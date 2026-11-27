@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Read-only CAN check: poll all 8 motors of one arm without enabling torque.
+
+    can-ping can0 right_arm
+    can-ping can1 left_arm
+"""
+import sys
+import time
+
+import openarm_can as oa
+
+iface = sys.argv[1] if len(sys.argv) > 1 else "can0"
+fd = "--classic" not in sys.argv
+
+arm = oa.OpenArm(iface, fd)
+arm.init_arm_motors(
+    [oa.MotorType.DM8009, oa.MotorType.DM8009, oa.MotorType.DM4340, oa.MotorType.DM4340,
+     oa.MotorType.DM4310, oa.MotorType.DM4310, oa.MotorType.DM4310],
+    [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07],
+    [0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17],
+)
+arm.init_gripper_motor(oa.MotorType.DM4310, 0x08, 0x18)
+arm.set_callback_mode_all(oa.CallbackMode.STATE)
+
+for _ in range(10):
+    arm.refresh_all()
+    arm.recv_all(2000)
+    time.sleep(0.02)
+
+motors = list(arm.get_arm().get_motors()) + list(arm.get_gripper().get_motors())
+coll = [(arm.get_arm(), i) for i in range(7)] + [(arm.get_gripper(), 0)]
+ok = 0
+print(f"{iface} ({'CAN FD' if fd else 'CAN 2.0'})")
+for j, (m, (c, i)) in enumerate(zip(motors, coll), start=1):
+    link = c.get_link_stats(i)
+    alive = link.ever_responded()
+    ok += alive
+    print(f"  J{j}  id 0x{j:02X}/0x{j + 0x10:02X}  "
+          f"{'OK ' if alive else '---'}  pos={m.get_position():+8.4f} rad  "
+          f"T_mos={m.get_state_tmos():3d}C  "
+          f"{oa.motor_error_to_string(m.get_error_code()) if alive else 'no reply'}")
+print(f"{ok}/8 motors answered")
+sys.exit(0 if ok == 8 else 1)

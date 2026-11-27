@@ -1,0 +1,32 @@
+services:
+  dora:
+    build:
+      context: ../../dora-openarm-data-collection
+      dockerfile: ../docker/dora/Dockerfile
+      additional_contexts:
+        patches: ./patches
+    image: openarm-dora:latest
+    container_name: openarm-dora
+    # Host network: SocketCAN (can0/can1) and the UI on http://localhost:8000.
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    # KER (M5Stack CoreS3, USB 303a:4002) via libusb; 189 = USB char devices,
+    # mounting /dev/bus/usb keeps it working across replugs.
+    # 81 = V4L2 video devices (ZED head camera in UVC mode).
+    device_cgroup_rules:
+      - "c 189:* rmw"
+      - "c 81:* rmw"
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+      # Host /dev under another name so cameras plugged in after the container
+      # started are visible too (/hostdev/videoN); run-ker-teleop finds them.
+      - /dev:/hostdev
+      - ./data:/opt/dora-openarm-data-collection/data
+      # Local module/metadata variants; run-ker-teleop copies them into the
+      # repo at each start (a directory mount, so host edits are seen live).
+      - ./overlay:/opt/openarm-overlay:ro
+      # Whole directory (not a single file) so host edits are seen live.
+      - ./bin:/opt/openarm-bin:ro
+    stdin_open: true
+    tty: true

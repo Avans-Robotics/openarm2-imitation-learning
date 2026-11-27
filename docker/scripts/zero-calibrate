@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Zero-position calibration for one arm, using the measured CAN mapping.
+#   zero-calibrate right|left
+# THE ARM MOVES and drives each joint into its mechanical stop.
+set -euo pipefail
+side=${1:?usage: zero-calibrate right|left}
+case "$side" in
+  right) port=${RIGHT_CAN:-can0} ;;
+  left)  port=${LEFT_CAN:-can1} ;;
+  *) echo "usage: zero-calibrate right|left"; exit 2 ;;
+esac
+echo ">>> ${side}_arm on ${port}: arm will move into its joint stops. Ctrl-C aborts (motors disable)."
+read -rp "Workspace clear and hand on power switch / e-stop? Type 'yes': " ok
+[[ "$ok" == "yes" ]] || { echo aborted; exit 1; }
+exec openarm-can-zero-position-calibration --canport "$port" --arm-side "${side}_arm"

@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Bring up OpenArm CAN interfaces.
+#   can-up            -> CAN FD, 1 Mbps nominal / 5 Mbps data on can0 can1
+#   can-up --classic  -> CAN 2.0, 1 Mbps
+#   IFACES="can0" can-up
+set -euo pipefail
+IFACES=${IFACES:-"can0 can1"}
+MODE=${1:-fd}
+for i in $IFACES; do
+  ip link set "$i" down || true
+  if [[ "$MODE" == "--classic" ]]; then
+    ip link set "$i" type can bitrate 1000000 restart-ms 100
+  else
+    ip link set "$i" type can bitrate 1000000 dbitrate 5000000 fd on restart-ms 100
+  fi
+  ip link set "$i" up
+  ip -details link show "$i" | sed -n '1p;3p'
+done

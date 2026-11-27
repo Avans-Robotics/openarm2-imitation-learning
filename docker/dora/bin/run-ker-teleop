@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# KER leader -> pedestal follower arms (+ UI on http://localhost:8000).
+#   run-ker-teleop                 # LEADER=ker, ROBOT=pedestal-zed if a ZED is plugged in, else pedestal-nocam
+#   ROBOT=dummy run-ker-teleop     # KER only, no real arms move
+set -euo pipefail
+cd /opt/dora-openarm-data-collection
+cp /opt/openarm-overlay/modules/*.yaml modules/
+cp /opt/openarm-overlay/metadata_*.yaml .
+
+# Head camera: a ZED in UVC mode, found by name (first capture node).
+HEAD_CAMERA=""
+for d in /sys/class/video4linux/video*; do
+  [[ -e "$d" ]] || continue
+  if grep -qi zed "$d/name" && [[ "$(cat "$d/index" 2>/dev/null)" == 0 ]]; then
+    HEAD_CAMERA=/hostdev/$(basename "$d"); break
+  fi
+done
+export HEAD_CAMERA
+if [[ -z "${ROBOT:-}" ]]; then
+  if [[ -n "$HEAD_CAMERA" ]]; then ROBOT=pedestal-zed; else ROBOT=pedestal-nocam; fi
+fi
+export LEADER=${LEADER:-ker} ROBOT
+if [[ "$ROBOT" == pedestal-zed ]]; then
+  [[ -n "$HEAD_CAMERA" ]] || { echo "ROBOT=pedestal-zed but no ZED camera found"; exit 1; }
+  echo ">>> ZED head camera: $HEAD_CAMERA ($(cat /sys/class/video4linux/$(basename "$HEAD_CAMERA")/name))"
+elif [[ "$ROBOT" == pedestal-nocam ]]; then
+  echo ">>> No ZED camera found: using dummy head images (ROBOT=pedestal-nocam)"
+fi
+
+if [[ "$ROBOT" != dummy && "$ROBOT" != mujoco ]]; then
+  # A USB re-enumeration (e.g. hub reset) recreates can0/can1 DOWN.
+  for i in can0 can1; do
+    if ! ip link show "$i" 2>/dev/null | grep -q "state UP"; then
+      echo ">>> $i is not up; configuring CAN FD 1M/5M"
+      ip link set "$i" down 2>/dev/null || true
+      ip link set "$i" type can bitrate 1000000 dbitrate 5000000 fd on restart-ms 100
+      ip link set "$i" up
+    fi
+  done
+  cat <<'EOF'
+
+>>> REAL ARMS. As soon as the dataflow starts, the UI powers BOTH arms on and
+    they move to the start pose (elbows ~90 deg) within ~2 s.
+    Then squeeze a KER gripper: that follower slowly aligns to the KER pose
+    (~0.25 rad/s) and then follows it live.
+    Stop: "Stop Arm" / "Quit" in the UI, or Ctrl-C here.
+EOF
+  read -rp "Workspace clear, hand on power switch / e-stop? Type 'yes': " ok
+  [[ "$ok" == "yes" ]] || { echo aborted; exit 1; }
+fi
+
+echo ">>> LEADER=$LEADER ROBOT=$ROBOT  (UI: http://localhost:8000)"
+exec scripts/dora-envsubst run dataflow.yaml --uv

@@ -1,0 +1,6 @@
+[submodule "dora-openarm-data-collection"]
+	path = dora-openarm-data-collection
+	url = https://github.com/enactic/dora-openarm-data-collection.git
+[submodule "openarm_ker_firmware"]
+	path = openarm_ker_firmware
+	url = https://github.com/enactic/openarm_ker_firmware.git

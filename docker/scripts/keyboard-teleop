@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Keyboard joint-jog teleop for OpenArm 2.0 on a pedestal (both arms).
+
+Motors are enabled holding their CURRENT pose (no startup move). Every key
+press nudges a target; the commanded position follows it at --max-speed.
+
+Keys
+  r / l        select right / left arm
+  1..8         select joint (8 = gripper)
+  w, Up        selected joint +step
+  s, Down      selected joint -step
+  + / -        step size x2 / /2
+  0            move selected arm to zero (hanging) pose
+  space        freeze: target := current commanded position
+  q, Esc       return both arms to zero, then disable motors and exit
+  Ctrl-C       same as q
+
+Run:  keyboard-teleop                 (both arms; CAN ports from $RIGHT_CAN/$LEFT_CAN)
+      keyboard-teleop --arms right
+"""
+import argparse
+import os
+import select
+import signal
+import sys
+import termios
+import time
+import tty
+
+import numpy as np
+import openarm_driver
+from openarm_driver.driver import SingleArmDriver
+
+
+class HoldDriver(SingleArmDriver):
+    """Enable and hold the current pose; no configured start/stop moves."""
+
+    def _on_start(self):
+        return True
+
+    def _on_stop(self):
+        return True
+
+
+def read_keys(fd):
+    keys = []
+    while select.select([fd], [], [], 0)[0]:
+        data = os.read(fd, 64).decode(errors="ignore")
+        i = 0
+        while i < len(data):
+            if data[i] == "\x1b" and data[i + 1:i + 2] == "[" and i + 2 < len(data):
+                keys.append({"A": "UP", "B": "DOWN"}.get(data[i + 2], ""))
+                i += 3
+            else:
+                keys.append(data[i])
+                i += 1
+    return keys
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--arms", default="right,left")
+    p.add_argument("--config", default="openarm_pedestal")
+    p.add_argument("--step", type=float, default=0.05, help="rad per key press")
+    p.add_argument("--max-speed", type=float, default=0.5, help="rad/s")
+    p.add_argument("--hz", type=float, default=100.0)
+    p.add_argument("--right-can", default=os.environ.get("RIGHT_CAN"))
+    p.add_argument("--left-can", default=os.environ.get("LEFT_CAN"))
+    args = p.parse_args()
+
+    config = openarm_driver.Config(args.config)
+    sides = [s.strip() for s in args.arms.split(",") if s.strip()]
+    drivers, limits, cmd, target = {}, {}, {}, {}
+    for s in sides:
+        name = f"{s}_arm"
+        iface = (args.right_can if s == "right" else args.left_can) or config.get_can_interface(name)
+        print(f"opening {name} on {iface} ...")
+        d = HoldDriver(name, config, can_interface=iface)
+        drivers[s] = d
+        limits[s] = config.get_joint_limits(name)
+
+    print("enabling motors (holding current pose) ...")
+    for s, d in drivers.items():
+        if not d.start():
+            print(f"{s}: start failed: {d.safety_stop_reason}")
+            for dd in drivers.values():
+                dd.openarm.disable_all()
+            return 1
+        cmd[s] = np.clip(d.last_command.copy(), limits[s][:, 0], limits[s][:, 1])
+        target[s] = cmd[s].copy()
+
+    sel_arm, sel_joint, step = sides[0], 0, args.step
+    dt = 1.0 / args.hz
+    quitting, quit_deadline = False, None
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    sigint = [False]
+    signal.signal(signal.SIGINT, lambda *_: sigint.__setitem__(0, True))
+    print(__doc__.split("Run:")[0])
+    try:
+        next_t = time.monotonic()
+        while True:
+            keys = read_keys(fd)
+            if sigint[0]:
+                sigint[0] = False
+                keys.append("q")
+            for k in keys:
+                if k in ("q", "\x1b", "\x03") and not quitting:
+                    quitting, quit_deadline = True, time.monotonic() + 15
+                    for s in sides:
+                        target[s] = np.zeros(8)
+                elif quitting:
+                    continue
+                elif k == "r" and "right" in drivers:
+                    sel_arm = "right"
+                elif k == "l" and "left" in drivers:
+                    sel_arm = "left"
+                elif k in "12345678" and len(k) == 1:
+                    sel_joint = int(k) - 1
+                elif k in ("w", "UP"):
+                    target[sel_arm][sel_joint] += step
+                elif k in ("s", "DOWN"):
+                    target[sel_arm][sel_joint] -= step
+                elif k == "+":
+                    step = min(step * 2, 0.4)
+                elif k == "-":
+                    step = max(step / 2, 0.005)
+                elif k == "0":
+                    target[sel_arm] = np.zeros(8)
+                elif k == " ":
+                    for s in sides:
+                        target[s] = cmd[s].copy()
+
+            done = True
+            for s, d in drivers.items():
+                lo, hi = limits[s][:, 0], limits[s][:, 1]
+                target[s] = np.clip(target[s], lo, hi)
+                delta = np.clip(target[s] - cmd[s], -args.max_speed * dt, args.max_speed * dt)
+                cmd[s] = cmd[s] + delta
+                if not d.send_position(cmd[s]):
+                    print(f"\r\n{s}: command rejected: {d.safety_stop_reason}\r")
+                    quitting, quit_deadline = True, time.monotonic()
+                done &= bool(np.all(np.abs(target[s] - cmd[s]) < 1e-3))
+
+            if quitting and (done or time.monotonic() > quit_deadline):
+                break
+
+            q = drivers[sel_arm].latest_state["qpos"] if drivers[sel_arm].latest_state else cmd[sel_arm]
+            line = " ".join(
+                (f"[{v:+.2f}]" if i == sel_joint else f" {v:+.2f} ") for i, v in enumerate(q)
+            )
+            status = "RETURNING TO ZERO..." if quitting else f"step {step:.3f}"
+            sys.stdout.write(f"\r{sel_arm:>5} J{sel_joint + 1} | {line} | {status}   ")
+            sys.stdout.flush()
+
+            next_t += dt
+            time.sleep(max(0.0, next_t - time.monotonic()))
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        print("\ndisabling motors ...")
+        for d in drivers.values():
+            d.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

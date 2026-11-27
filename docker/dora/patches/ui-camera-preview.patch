@@ -1,0 +1,159 @@
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-11-27 16:21:18.821534055 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-11-27 16:21:18.840480738 +0100
+@@ -24,7 +24,7 @@
+ import json
+ from collections.abc import AsyncIterable
+ from fastapi import FastAPI, Request
+-from fastapi.responses import HTMLResponse, RedirectResponse
++from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
+ from fastapi.sse import EventSourceResponse, ServerSentEvent
+ from fastapi.templating import Jinja2Templates
+ import os
+@@ -85,6 +85,10 @@
+ )
+ 
+ CAMERA_TIMESTAMP_WINDOW = 60
++
++# Live preview: the latest (value, metadata) per camera input, served as
++# JPEG snapshots and MJPEG streams under /camera/<input>.jpg|.mjpg.
++camera_latest: dict[str, tuple] = {}
+ CAMERA_STALE_AFTER_S = 1.0
+ 
+ # dora-openarm status inputs, one per arm. The input id matches the State field
+@@ -546,6 +550,58 @@
+         await asyncio.sleep(0.5)
+ 
+ 
++def _camera_jpeg(name: str) -> bytes | None:
++    """Latest frame of a camera input as JPEG bytes (None if not seen yet)."""
++    latest = camera_latest.get(name)
++    if latest is None:
++        return None
++    value, metadata = latest
++    data = value.to_numpy(zero_copy_only=False)
++    encoding = str(metadata.get("encoding", "jpeg")).lower()
++    if encoding in ("jpeg", "jpg", "mjpeg"):
++        return data.tobytes()
++    if encoding in ("bgr8", "rgb8"):
++        import cv2
++
++        frame = data.reshape(int(metadata["height"]), int(metadata["width"]), 3)
++        if encoding == "rgb8":
++            frame = frame[:, :, ::-1]
++        ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
++        return jpeg.tobytes() if ok else None
++    return None
++
++
++@app.get("/camera/{name}.jpg")
++def _camera_snapshot(name: str):
++    """Latest frame of one camera as a JPEG."""
++    data = _camera_jpeg(name)
++    if data is None:
++        return Response(status_code=404)
++    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
++
++
++@app.get("/camera/{name}.mjpg")
++async def _camera_stream(name: str, fps: float = 10.0):
++    """Live MJPEG stream of one camera (for an <img> tag)."""
++    period = 1.0 / max(1.0, min(fps, 30.0))
++
++    async def frames():
++        while state.running:
++            data = _camera_jpeg(name)
++            if data:
++                yield (
++                    b"--frame\r\nContent-Type: image/jpeg\r\n"
++                    + f"Content-Length: {len(data)}\r\n\r\n".encode()
++                    + data
++                    + b"\r\n"
++                )
++            await asyncio.sleep(period)
++
++    return StreamingResponse(
++        frames(), media_type="multipart/x-mixed-replace; boundary=frame"
++    )
++
++
+ @app.post("/quit")
+ def _quit(request: Request):
+     _command_quit()
+@@ -600,6 +656,7 @@
+                 )
+                 continue
+             if event_id in CAMERA_INPUTS:
++                camera_latest[event_id] = (event["value"], event["metadata"])
+                 _update_camera_stats(
+                     event_id,
+                     _event_ts_to_seconds(event["metadata"].get("timestamp")),
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html	2026-11-27 16:21:18.822369414 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html	2026-11-27 16:25:32.442999560 +0100
+@@ -155,6 +155,30 @@
+ 
+       form { display: inline; }
+ 
++      .camera-preview {
++        width: min(960px, 100%);
++        margin: 1rem auto;
++      }
++      .camera-preview-grid {
++        display: grid;
++        grid-template-columns: repeat(2, 1fr);
++        gap: 0.5rem;
++      }
++      .camera-preview figure {
++        margin: 0;
++      }
++      .camera-preview img {
++        width: 100%;
++        display: block;
++        background: #111;
++        aspect-ratio: 16 / 9;
++        object-fit: contain;
++      }
++      .camera-preview figcaption {
++        font-size: 0.8rem;
++        opacity: 0.7;
++        text-align: center;
++      }
+       .camera-stats {
+         background: #1a1a2e;
+         padding: 16px 24px;
+@@ -331,6 +355,34 @@
+       </form>
+     {% endif -%}
+ 
++    <div class="camera-preview">
++      <div class="camera-stats-title">Camera preview</div>
++      <div class="camera-preview-grid">
++        {% for cam, label in [("camera_head_left", "head L"), ("camera_head_right", "head R"),
++                              ("camera_wrist_left", "wrist L"), ("camera_wrist_right", "wrist R")] -%}
++        <figure>
++          <img class="camera-preview-img" data-cam="{{ cam }}" alt="{{ label }}">
++          <figcaption>{{ label }}</figcaption>
++        </figure>
++        {% endfor -%}
++      </div>
++    </div>
++    <script>
++      // Poll JPEG snapshots, one request in flight per image. (MJPEG streams
++      // would each hold a connection, and browsers allow only 6 per host; the
++      // stats panels already hold 5.)
++      for (const img of document.querySelectorAll(".camera-preview-img")) {
++        const next = () => setTimeout(load, 150);
++        const load = () => {
++          if (document.hidden) return next();
++          img.src = `/camera/${img.dataset.cam}.jpg?t=${Date.now()}`;
++        };
++        img.onload = next;
++        img.onerror = () => setTimeout(load, 1000);
++        load();
++      }
++    </script>
++
+     <div class="camera-stats" id="camera-panel" hidden>
+       <div class="camera-stats-title">Camera streams</div>
+       <div class="stat-row stale" data-cam="camera_wrist_right">

@@ -1,0 +1,19 @@
+services:
+  openarm:
+    build: .
+    image: openarm-base:latest
+    container_name: openarm
+    # SocketCAN interfaces live in the host network namespace; NET_ADMIN lets
+    # the container set bitrate / bring them up.
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+    environment:
+      # Measured on this setup: right arm on can1, left arm on can0
+      # (opposite of the docs default).
+      RIGHT_CAN: can1
+      LEFT_CAN: can0
+    stdin_open: true
+    tty: true
+    volumes:
+      - ./scripts:/opt/openarm/scripts

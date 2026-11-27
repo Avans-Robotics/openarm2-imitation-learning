@@ -1,0 +1,155 @@
+# Copyright 2026 Enactic, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ROBOT=pedestal-nocam: real pedestal arms on CAN with THIS setup's mapping
+# (right=can1, left=can0) and dummy test-image cameras instead of real ones.
+# Local variant of robot-pedestal.yaml for first KER teleop tests.
+# See robot-cell.yaml for the common inputs and outputs.
+module:
+  name: robot-pedestal-nocam
+  inputs:
+    - tick
+    - camera_tick
+    - command
+    - arm_command
+    - position_right
+    - position_left
+    - joystick_y
+    - button_x
+    - pose_right
+    - pose_left
+  outputs:
+    - state_right
+    - state_left
+    - arm_state_right
+    - arm_state_left
+    - status_right
+    - status_left
+    - camera_wrist_right
+    - camera_wrist_left
+    - camera_head_left
+    - camera_head_right
+    - camera_ceiling
+    - elevation_action
+    - elevation_observation
+
+nodes:
+  - id: right
+    path: ../dora-openarm
+    args: "--side right --align-trigger gripper --config openarm_pedestal --can-interface can1"
+    inputs:
+      # Event ID is only used. Event value isn't used.
+      request_state: _mod/position_right
+      move_position: _mod/position_right
+      command: _mod/arm_command
+    outputs:
+      - state
+      - status
+
+  - id: left
+    path: ../dora-openarm
+    args: "--side left --align-trigger gripper --config openarm_pedestal --can-interface can0"
+    inputs:
+      request_state: _mod/position_left
+      move_position: _mod/position_left
+      command: _mod/arm_command
+    outputs:
+      - state
+      - status
+
+  # Renames the followers' outputs to the common names.
+  - id: arms
+    path: ../dora-echo
+    inputs:
+      state_right: right/state
+      state_left: left/state
+      arm_state_right: right/state
+      arm_state_left: left/state
+      status_right: right/status
+      status_left: left/status
+    outputs:
+      - state_right
+      - state_left
+      - arm_state_right
+      - arm_state_left
+      - status_right
+      - status_left
+      # Not sent by the pedestal.
+      - elevation_action
+      - elevation_observation
+
+  - id: wrist-right
+    path: ../dora-openarm-dummy-camera
+    env: &dummy_camera_env
+      ENCODING: "jpeg"
+      IMAGE_HEIGHT: 600
+      IMAGE_WIDTH: 960
+      JPEG_QUALITY: 90
+    inputs:
+      tick: _mod/camera_tick
+    outputs:
+      - image
+
+  - id: wrist-left
+    path: ../dora-openarm-dummy-camera
+    env: *dummy_camera_env
+    inputs:
+      tick: _mod/camera_tick
+    outputs:
+      - image
+
+  - id: head-left
+    path: ../dora-openarm-dummy-camera
+    # The same size as one side of `head-stereo` in robot-cell.yaml.
+    env: &dummy_head_camera_env
+      ENCODING: "jpeg"
+      IMAGE_HEIGHT: 720
+      IMAGE_WIDTH: 1280
+      JPEG_QUALITY: 90
+    inputs:
+      tick: _mod/camera_tick
+    outputs:
+      - image
+
+  - id: head-right
+    path: ../dora-openarm-dummy-camera
+    env: *dummy_head_camera_env
+    inputs:
+      tick: _mod/camera_tick
+    outputs:
+      - image
+
+  # Renames `image` of each camera to the common names. Stops on Quit with
+  # the cameras because `camera_tick` is closed.
+  - id: cameras
+    path: ../dora-echo
+    inputs:
+      camera_wrist_right: wrist-right/image
+      camera_wrist_left: wrist-left/image
+      camera_head_left: head-left/image
+      camera_head_right: head-right/image
+    outputs:
+      - camera_wrist_right
+      - camera_wrist_left
+      - camera_head_left
+      - camera_head_right
+
+  # No ceiling camera. Closes its output on Quit.
+  - id: quittable-ceiling
+    path: ../dora-openarm-quitter
+    inputs:
+      command: _mod/command
+    outputs:
+      # Not sent by the pedestal.
+      - camera_ceiling
