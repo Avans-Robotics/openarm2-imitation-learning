@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Train an ACT policy on a converted dataset (on the laptop GPU).
+#
+#   train-act ker-pedestal-zed                    # 100k steps (LeRobot default)
+#   train-act ker-pedestal-zed --steps=2000       # quick test
+#
+# Extra arguments go to lerobot-train (--batch_size=, --steps=, --save_freq=,
+# --policy.chunk_size=, --resume=true --config_path=..., ...).
+# Output: /workspace/outputs/act-<dataset>-<timestamp>
+set -euo pipefail
+[[ $# -ge 1 ]] || { echo "Usage: train-act <dataset> [lerobot-train options]"; ls /workspace/datasets 2>/dev/null; exit 1; }
+name=$1; shift
+root="/workspace/datasets/$name"
+[[ -f "$root/meta/info.json" ]] || { echo "no LeRobot dataset at $root (run convert-dataset $name)"; exit 1; }
+run="act-$name-$(date +%Y%m%d-%H%M%S)"
+exec lerobot-train \
+  --dataset.repo_id="local/$name" \
+  --dataset.root="$root" \
+  --policy.type=act \
+  --policy.device=cuda \
+  --policy.push_to_hub=false \
+  --output_dir="/workspace/outputs/$run" \
+  --job_name="$run" \
+  "$@"

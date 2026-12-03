@@ -27,6 +27,10 @@ driver (`peak_usb`, in the mainline kernel).
 docker/                     openarm-base: CAN tools, calibration, keyboard teleop
   Dockerfile, compose.yaml
   scripts/                  can-up, can-ping, can-watch, zero-calibrate, keyboard-teleop
+docker/lerobot/             openarm-lerobot: LeRobot on the GPU (convert, train, serve)
+  Dockerfile, compose.yaml, install-nvidia-container-toolkit.sh
+  bin/                      gpu-check, convert-dataset, train-act
+  workspace/                LeRobot datasets + training runs (git-ignored)
 docker/dora/                openarm-dora: dora-rs data collection (KER -> arms, UI, recorder)
   Dockerfile, compose.yaml
   bin/run-ker-teleop        launcher (CAN check, ZED detection, safety prompt)
@@ -95,6 +99,36 @@ dataset (or move the old one away) when you change it.
 Datasets are written to `docker/dora/data/<leader>-<robot>/dataset` in the
 OpenArm dataset format (0.4.0).
 
+### 3. Convert and train with LeRobot (`openarm-lerobot`, GPU)
+
+Once per host, let Docker use the GPU (needs sudo, restarts Docker):
+
+```bash
+docker/lerobot/install-nvidia-container-toolkit.sh
+```
+
+Then:
+
+```bash
+cd docker/lerobot && docker compose up -d --build
+docker exec -it openarm-lerobot bash
+```
+
+Inside the container:
+
+```bash
+gpu-check                             # PyTorch sees the GPU
+convert-dataset                       # list the recordings in docker/dora/data
+convert-dataset ker-pedestal-zed      # -> LeRobot v3.0 in workspace/datasets/
+train-act ker-pedestal-zed --steps=2000   # ACT on the laptop GPU -> workspace/outputs/
+```
+
+`convert-dataset` runs Enactic's
+[`openarm-dataset-convert --format lerobot_v3.0`](https://github.com/enactic/openarm_dataset)
+(30 fps by default; extra options such as `--success-only` are passed on).
+`train-act` passes extra options to `lerobot-train`. The container has
+LeRobot 0.7 with ACT, SmolVLA and the policy server (`lerobot-policy-server`).
+
 ## Known quirks
 
 - **USB hub resets.** Plugging a device into the hub the PCAN adapter is on can
@@ -114,9 +148,8 @@ OpenArm dataset format (0.4.0).
 - [x] CAN, zero calibration, keyboard teleop
 - [x] KER teleop and recording with the dora UI, ZED head camera, camera preview
 - [ ] Wrist cameras (cables on order)
-- [ ] LeRobot GPU container: convert recordings with
-      [`openarm-dataset-convert --format lerobot_v3.0`](https://github.com/enactic/openarm_dataset),
-      train on the laptop or the Avans AI Lab
+- [x] LeRobot GPU container: convert recordings to LeRobot v3.0, train ACT on the laptop
+- [ ] Training on the Avans AI Lab
 - [ ] Inference from dora: a `policy` leader that gets actions from a LeRobot
       policy server on the laptop GPU
 

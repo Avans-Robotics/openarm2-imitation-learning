@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Check that PyTorch sees the GPU inside the container and can run on it."""
+import torch
+
+print(f"torch {torch.__version__}, CUDA {torch.version.cuda}")
+if not torch.cuda.is_available():
+    raise SystemExit("CUDA not available: is the NVIDIA Container Toolkit installed "
+                     "and the container started with the GPU (docker compose up)?")
+for i in range(torch.cuda.device_count()):
+    p = torch.cuda.get_device_properties(i)
+    print(f"GPU {i}: {p.name}, {p.total_memory / 2**30:.1f} GiB, sm_{p.major}{p.minor}")
+x = torch.randn(4096, 4096, device="cuda")
+torch.cuda.synchronize()
+print("matmul ok:", float((x @ x).abs().mean()) > 0)

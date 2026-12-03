@@ -10,3 +10,6 @@ docker/dora/data/
 __pycache__/
 *.pyc
 .venv/
+
+# LeRobot datasets and training runs (docker/lerobot/workspace).
+docker/lerobot/workspace/

@@ -1,0 +1,30 @@
+services:
+  lerobot:
+    build: .
+    image: openarm-lerobot:latest
+    container_name: openarm-lerobot
+    # Host network: the policy server (zenoh) is reachable from the dora
+    # container, which also uses the host network.
+    network_mode: host
+    # PyTorch DataLoader workers share batches through /dev/shm.
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      # OpenArm datasets recorded by the dora container (input for conversion).
+      - ../dora/data:/data/openarm
+      # Converted LeRobot datasets (datasets/) and training runs (outputs/).
+      - ./workspace:/workspace
+      - hf-cache:/hf-cache
+      # Whole directory (not single files) so host edits are seen live.
+      - ./bin:/opt/lerobot-bin:ro
+    stdin_open: true
+    tty: true
+
+volumes:
+  hf-cache:

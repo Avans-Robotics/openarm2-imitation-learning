@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Convert an OpenArm dataset recorded by the dora container into a LeRobot
+# v3.0 dataset under /workspace/datasets/.
+#
+#   convert-dataset                       # list the recorded datasets
+#   convert-dataset ker-pedestal-zed      # -> /workspace/datasets/ker-pedestal-zed
+#   convert-dataset ker-pedestal-zed --success-only --fps 30
+#
+# Extra arguments go to openarm-dataset-convert (--fps, --success-only,
+# --state, --smoothing-cutoff, --train-split, --arm-dynamics, ...).
+set -euo pipefail
+SRC_ROOT=/data/openarm
+DST_ROOT=/workspace/datasets
+
+if [[ $# -eq 0 || "$1" == -* ]]; then
+  echo "Recorded OpenArm datasets in $SRC_ROOT:"
+  for d in "$SRC_ROOT"/*/dataset; do
+    [[ -f "$d/metadata.yaml" ]] || continue
+    n=$(find "$d/episodes" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+    echo "  $(basename "$(dirname "$d")")  ($n episodes)"
+  done
+  echo "Usage: convert-dataset <name> [openarm-dataset-convert options]"
+  exit 0
+fi
+
+name=$1; shift
+src="$SRC_ROOT/$name/dataset"
+[[ -d "$src" ]] || src="$SRC_ROOT/$name"
+[[ -f "$src/metadata.yaml" ]] || { echo "no OpenArm dataset at $SRC_ROOT/$name"; exit 1; }
+dst="$DST_ROOT/$name"
+if [[ -e "$dst" ]]; then
+  echo "$dst exists; move it away first (conversion writes a fresh dataset)"; exit 1
+fi
+mkdir -p "$DST_ROOT"
+echo ">>> $src -> $dst"
+openarm-dataset-convert "$src" "$dst" --format lerobot_v3.0 "$@"
+echo ">>> done. Train with:  train-act $name"
