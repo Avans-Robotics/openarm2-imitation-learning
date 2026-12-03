@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Serve a trained LeRobot checkpoint to the dora `policy` leader over HTTP.
+
+    policy-server /workspace/outputs/<run>/checkpoints/last/pretrained_model
+    policy-server <checkpoint> --port 8765 --device cuda --n-action-steps 30
+
+The model is loaded and validated with LeRobot's own serving code
+(`lerobot.remote_inference.load_deployment` -> `PolicyRunner`), so
+preprocessing, normalisation and action unnormalisation are exactly what
+`lerobot-policy-server` would do. Only the transport is different: plain HTTP
+on localhost instead of LeRobot's zenoh session protocol, because dora (not a
+LeRobot robot driver) owns the arms, timing and safety.
+
+Endpoints
+  GET  /spec   JSON: fps, chunk length, state/action names, camera shapes
+  POST /act    body: .npz with `state` float32[N], `task` str and one
+               `image/<feature>` uint8 array (JPEG bytes) per camera
+               reply: .npz with `actions` float32[T, D] and `infer_s`
+  POST /reset  reset policy state (called at episode start)
+"""
+import argparse
+import io
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from lerobot.inference.contracts import ObservationSnapshot
+from lerobot.remote_inference import ExecutionConfig, ModelConfig, ServerConfig, load_deployment
+from lerobot.transport import ZenohConfig
+from lerobot.utils.feature_spec import FeatureSpec
+
+SEMANTICS = "openarm-qpos-rad-v1"
+
+
+def _dataset_names(checkpoint: Path) -> dict[str, list[str]]:
+    """Component names of the training dataset's vectors, if still available."""
+    try:
+        train_cfg = json.loads((checkpoint / "train_config.json").read_text())
+        info = json.loads((Path(train_cfg["dataset"]["root"]) / "meta" / "info.json").read_text())
+        return {k: list(v.get("names") or []) for k, v in info["features"].items()}
+    except (OSError, KeyError, TypeError, ValueError):
+        return {}
+
+
+def build_config(checkpoint: Path, device: str, fps: float, n_action_steps: int | None) -> ServerConfig:
+    """Derive the serving contract from the checkpoint's own feature declarations."""
+    policy_cfg = json.loads((checkpoint / "config.json").read_text())
+    names = _dataset_names(checkpoint)
+    features = []
+    for name, spec in policy_cfg["input_features"].items():
+        shape = list(spec["shape"])
+        if spec["type"] == "VISUAL":  # saved as CHW, served as HWC uint8 RGB
+            features.append(FeatureSpec(name, (shape[1], shape[2], 3), "uint8", "rgb", (), f"rgb-{name}"))
+        elif spec["type"] == "STATE":
+            n = names.get(name, [])
+            features.append(FeatureSpec(name, tuple(shape), "float32", "tensor",
+                                        tuple(n) if len(n) == shape[0] else (), SEMANTICS))
+        else:
+            raise SystemExit(f"unsupported input feature {name}: {spec['type']}")
+    act = policy_cfg["output_features"]["action"]
+    act_names = names.get("action", [])
+    action = FeatureSpec("action", tuple(act["shape"]), "float32", "tensor",
+                         tuple(act_names) if len(act_names) == act["shape"][0] else (), SEMANTICS)
+    return ServerConfig(
+        deployment="openarm",
+        model=ModelConfig(repo_or_path=str(checkpoint), device=device),
+        execution=ExecutionConfig(supported_modes=["chunk"], action_fps=fps, warmup_calls=1,
+                                  n_action_steps=n_action_steps),
+        # Required by ServerConfig validation; no zenoh session is opened here.
+        zenoh=ZenohConfig(listen_endpoints=["tcp/127.0.0.1:7447"]),
+        semantics=SEMANTICS,
+        robot_type="openarm_bimanual",
+        features=features,
+        action_feature=action,
+    )
+
+
+class Server:
+    def __init__(self, checkpoint: Path, device: str, fps: float, n_action_steps: int | None):
+        self.cfg = build_config(checkpoint, device, fps, n_action_steps)
+        print(f"loading {checkpoint} on {device} ...", flush=True)
+        self.runner, identity = load_deployment(self.cfg)
+        self.lock = threading.Lock()
+        self.fps = fps
+        self.features = {f.name: f for f in self.cfg.features}
+        self.resized = set()
+        caps = self.runner.capabilities
+        self.spec = {
+            "fps": fps,
+            "prediction_steps": caps.prediction_steps,
+            "execution_steps": caps.execution_steps,
+            "state": {f.name: {"shape": list(f.shape), "names": list(f.names)}
+                      for f in self.cfg.features if f.kind == "tensor"},
+            "images": {f.name: list(f.shape) for f in self.cfg.features if f.kind == "rgb"},
+            "action_names": list(self.cfg.action_feature.names),
+            "action_dim": self.cfg.action_feature.shape[0],
+            "checkpoint": str(checkpoint),
+            "identity": identity,
+        }
+        print(json.dumps({k: v for k, v in self.spec.items() if k != "identity"}, indent=1), flush=True)
+
+    def act(self, body: bytes) -> bytes:
+        req = np.load(io.BytesIO(body), allow_pickle=False)
+        obs = {}
+        for name, f in self.features.items():
+            if f.kind == "rgb":
+                img = cv2.imdecode(req[f"image/{name}"], cv2.IMREAD_COLOR)
+                if img is None:
+                    raise ValueError(f"could not decode JPEG for {name}")
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                h, w = f.shape[:2]
+                if img.shape[:2] != (h, w):
+                    if name not in self.resized:
+                        print(f"note: resizing {name} {img.shape[1]}x{img.shape[0]} -> {w}x{h}", flush=True)
+                        self.resized.add(name)
+                    img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+                obs[name] = img
+            else:
+                obs[name] = np.asarray(req[name], dtype=np.float32).reshape(f.shape)
+        task = str(req["task"]) if "task" in req.files else ""
+        t0 = time.perf_counter()
+        with self.lock:
+            chunk = self.runner.predict(ObservationSnapshot(features=obs, capture_time=time.time(), task=task))
+        infer_s = time.perf_counter() - t0
+        out = io.BytesIO()
+        np.savez(out, actions=chunk.canonical_actions.numpy().astype(np.float32), infer_s=np.float32(infer_s))
+        return out.getvalue()
+
+    def reset(self) -> None:
+        with self.lock:
+            self.runner.reset()
+
+
+def make_handler(server: Server):
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/spec":
+                self._reply(200, json.dumps(server.spec).encode(), "application/json")
+            else:
+                self._reply(404, b"not found", "text/plain")
+
+        def do_POST(self):  # noqa: N802
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            try:
+                if self.path == "/act":
+                    self._reply(200, server.act(body), "application/octet-stream")
+                elif self.path == "/reset":
+                    server.reset()
+                    self._reply(200, b"ok", "text/plain")
+                else:
+                    self._reply(404, b"not found", "text/plain")
+            except Exception as exc:  # report to the client instead of dropping the connection
+                print(f"error on {self.path}: {exc!r}", flush=True)
+                self._reply(500, repr(exc).encode(), "text/plain")
+
+        def log_message(self, fmt, *args):  # keep the console readable at 10+ requests/s
+            pass
+
+    return Handler
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("checkpoint", type=Path, help="pretrained_model directory of a training run")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--device", default="cuda")
+    p.add_argument("--fps", type=float, default=30.0, help="action rate the dataset was converted at")
+    p.add_argument("--n-action-steps", type=int, default=None,
+                   help="return only the first N steps of each chunk (default: the whole chunk)")
+    args = p.parse_args()
+    ckpt = args.checkpoint
+    if (ckpt / "pretrained_model").is_dir():
+        ckpt = ckpt / "pretrained_model"
+    server = Server(ckpt.resolve(), args.device, args.fps, args.n_action_steps)
+    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(server))
+    print(f"policy server ready on http://{args.host}:{args.port}", flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Run a trained LeRobot policy on the arms through dora (+ UI on :8000).
+# Start policy-server in the openarm-lerobot container first. See run-ker-teleop.
+#   run-policy                 # real arms (ROBOT picked as for run-ker-teleop)
+#   ROBOT=dummy run-policy     # no hardware: dummy arms and cameras
+export LEADER=policy
+exec run-ker-teleop "$@"

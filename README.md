@@ -29,12 +29,14 @@ docker/                     openarm-base: CAN tools, calibration, keyboard teleo
   scripts/                  can-up, can-ping, can-watch, zero-calibrate, keyboard-teleop
 docker/lerobot/             openarm-lerobot: LeRobot on the GPU (convert, train, serve)
   Dockerfile, compose.yaml, install-nvidia-container-toolkit.sh
-  bin/                      gpu-check, convert-dataset, train-act
+  bin/                      gpu-check, convert-dataset, train-act, policy-server
   workspace/                LeRobot datasets + training runs (git-ignored)
 docker/dora/                openarm-dora: dora-rs data collection (KER -> arms, UI, recorder)
   Dockerfile, compose.yaml
   bin/run-ker-teleop        launcher (CAN check, ZED detection, safety prompt)
-  overlay/                  local robot modules + metadata (swapped CAN, ZED, placeholders)
+  bin/run-policy            same, with a LeRobot policy as leader
+  bin/dora-openarm-policy   the policy leader node
+  overlay/                  local modules (swapped CAN, ZED, placeholders, policy leader) + metadata
   patches/                  local patches to upstream nodes (UI camera preview)
   data/                     recorded datasets (git-ignored)
 dora-openarm-data-collection/   upstream (enactic), submodule, pinned
@@ -125,9 +127,48 @@ train-act ker-pedestal-zed --steps=2000   # ACT on the laptop GPU -> workspace/o
 
 `convert-dataset` runs Enactic's
 [`openarm-dataset-convert --format lerobot_v3.0`](https://github.com/enactic/openarm_dataset)
-(30 fps by default; extra options such as `--success-only` are passed on).
-`train-act` passes extra options to `lerobot-train`. The container has
-LeRobot 0.7 with ACT, SmolVLA and the policy server (`lerobot-policy-server`).
+(30 fps by default; extra options such as `--success-only` are passed on) and
+then scales the camera videos to 640 px wide (`--image-width W`, `0` keeps the
+full size). Full-size images don't fit in GPU memory: five 960×600 cameras
+already exceed 23 GB with ACT at batch size 4, while 640 px needs ~9 GB at
+batch size 8. `train-act` passes extra options to `lerobot-train`.
+
+### 4. Run a trained policy on the arms (inference)
+
+```
+openarm-lerobot (GPU)                         openarm-dora
+policy-server  <──HTTP localhost:8765──  dora-openarm-policy (LEADER=policy)
+  LeRobot checkpoint                        cameras + arm states + task prompt in,
+  -> action chunk (e.g. 100 steps @ 30 Hz)  time-aligned, interpolated, speed-capped
+                                            joint targets out at 250 Hz -> followers
+```
+
+```bash
+# 1. serve a checkpoint (LeRobot container)
+docker exec -it openarm-lerobot policy-server /workspace/outputs/<run>/checkpoints/last
+# 2. run the dataflow with the policy as leader (dora container)
+docker exec -it openarm-dora run-policy
+```
+
+Then in the UI (<http://localhost:8000>): the arms power on to the start pose
+as usual, **Start!** starts the policy for the current task (each arm first
+creeps to the policy's pose at ~0.25 rad/s, then follows it) and records the
+rollout as an episode in `docker/dora/data/policy-<robot>`; **Success / Fail /
+Cancel** stops the policy and the arms hold. Stop Arm / Quit work as always.
+
+- `policy-server` loads the checkpoint with LeRobot's own serving code
+  (`load_deployment` → `PolicyRunner`: same pre/post-processing as
+  `lerobot-policy-server`); live camera frames are scaled to the size the
+  model was trained on.
+- The leader asks for the next chunk when 0.3 s of plan is left, plays at most
+  1 s of each chunk before replanning and caps joint speed at 1 rad/s, on top
+  of the followers' own limits (`POLICY_REFILL_S`, `POLICY_MAX_EXEC_S`,
+  `POLICY_MAX_SPEED`).
+- `ROBOT=dummy run-policy` runs the same thing without hardware.
+- `run-policy` generates the dataflow from upstream `dataflow.yaml`: the policy
+  leader also gets the wrist/ceiling cameras, arm states and UI commands, the
+  followers align without the KER's gripper trigger and publish their state on
+  the 250 Hz tick.
 
 ## Known quirks
 
@@ -150,8 +191,9 @@ LeRobot 0.7 with ACT, SmolVLA and the policy server (`lerobot-policy-server`).
 - [ ] Wrist cameras (cables on order)
 - [x] LeRobot GPU container: convert recordings to LeRobot v3.0, train ACT on the laptop
 - [ ] Training on the Avans AI Lab
-- [ ] Inference from dora: a `policy` leader that gets actions from a LeRobot
-      policy server on the laptop GPU
+- [x] Inference from dora: a `policy` leader that gets actions from a policy
+      server on the laptop GPU (tested end to end with the dummy robot)
+- [ ] First policy trained on real KER episodes, tested on the arms
 
 ## License
 

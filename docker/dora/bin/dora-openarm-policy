@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""dora leader node: drive the follower arms with a LeRobot policy.
+
+The policy runs in the openarm-lerobot container (`policy-server`, GPU); this
+node only moves data:
+
+  cameras + arm states + task prompt --HTTP--> policy-server --> action chunk
+  action chunk --(time-aligned, interpolated, speed-capped)--> follower_position_*
+
+Episode control comes from the UI: "Start!" starts the policy (and the
+recorder records the rollout), Success/Fail/Cancel stop it. While stopped the
+node sends nothing, so the followers hold their last target.
+
+Environment
+  POLICY_SERVER      http://127.0.0.1:8765
+  POLICY_REFILL_S    0.3   ask for the next chunk when this much plan is left [s]
+  POLICY_MAX_EXEC_S  1.0   play at most this much of each chunk before replanning [s]
+  POLICY_MAX_SPEED   1.0   cap on commanded joint speed [rad/s], on top of the
+                           follower's own limits
+  METADATA_FILE      task prompts (the `tasks:` list), as for the UI
+"""
+import io
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import dora
+import numpy as np
+import pyarrow as pa
+import yaml
+
+SERVER = os.getenv("POLICY_SERVER", "http://127.0.0.1:8765")
+REFILL_S = float(os.getenv("POLICY_REFILL_S", "0.3"))
+MAX_EXEC_S = float(os.getenv("POLICY_MAX_EXEC_S", "1.0"))
+MAX_SPEED = float(os.getenv("POLICY_MAX_SPEED", "1.0"))
+SIDES = ("right", "left")
+
+
+def log(msg: str) -> None:
+    print(f"[policy] {msg}", flush=True)
+
+
+def component_index(name: str, i: int) -> tuple[str, int] | None:
+    """Map a LeRobot component name to (side, qpos index); None = not an arm joint."""
+    m = re.fullmatch(r"(right|left)_(?:joint([1-7])|(gripper))\.pos", name)
+    if m:
+        return m.group(1), (int(m.group(2)) - 1) if m.group(2) else 7
+    if not name and i < 16:  # unnamed vector: right 8 then left 8, as converted
+        return SIDES[i // 8], i % 8
+    return None
+
+
+def qpos_of(value: pa.Array) -> np.ndarray:
+    """qpos from a follower state ({"qpos": [...], ...} struct) or a flat array."""
+    if pa.types.is_struct(value.type):
+        value = value.field("qpos")[0].values
+    return np.asarray(value.to_numpy(zero_copy_only=False), dtype=np.float32)
+
+
+def as_jpeg(value: pa.Array, metadata: dict) -> np.ndarray:
+    """Camera frame as JPEG bytes (uint8); raw bgr8/rgb8 frames are encoded."""
+    data = value.to_numpy(zero_copy_only=False)
+    encoding = str(metadata.get("encoding", "jpeg")).lower()
+    if encoding in ("jpeg", "jpg", "mjpeg"):
+        return data
+    import cv2
+
+    frame = data.reshape(int(metadata["height"]), int(metadata["width"]), 3)
+    if encoding == "rgb8":
+        frame = frame[:, :, ::-1]
+    ok, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+    return jpeg.reshape(-1)
+
+
+def load_tasks() -> list[str]:
+    try:
+        with open(os.getenv("METADATA_FILE", "")) as f:
+            return [t["prompt"] for t in yaml.safe_load(f).get("tasks", [])]
+    except (OSError, TypeError, KeyError, yaml.YAMLError):
+        return []
+
+
+class Plan:
+    """One action chunk anchored at the capture time of its observation."""
+
+    def __init__(self, t0: float, actions: np.ndarray, fps: float):
+        self.t0, self.actions, self.fps = t0, actions, fps
+        self.last = min(len(actions) - 1, int(MAX_EXEC_S * fps))
+
+    def remaining(self, now: float) -> float:
+        return self.last / self.fps - (now - self.t0)
+
+    def at(self, now: float) -> np.ndarray | None:
+        x = (now - self.t0) * self.fps
+        if x > self.last:
+            return None
+        i = int(np.clip(np.floor(x), 0, self.last))
+        j = min(i + 1, self.last)
+        frac = float(np.clip(x - i, 0.0, 1.0))
+        return self.actions[i] * (1 - frac) + self.actions[j] * frac
+
+
+class PolicyLeader:
+    def __init__(self):
+        self.spec = self._wait_for_server()
+        self.fps = float(self.spec["fps"])
+        (self.state_name, state), = self.spec["state"].items()
+        self.state_map = [component_index(n, i) for i, n in
+                          enumerate(state["names"] or [""] * state["shape"][0])]
+        self.action_map = [component_index(n, i) for i, n in
+                           enumerate(self.spec["action_names"] or [""] * self.spec["action_dim"])]
+        # observation.images.head_left -> camera_head_left (dora input id)
+        self.cameras = {f: "camera_" + f.rsplit(".", 1)[-1] for f in self.spec["images"]}
+        extra = [n for n, m in zip(state["names"], self.state_map) if m is None]
+        if extra:
+            log(f"state components without a source on this robot, sent as 0: {extra}")
+        self.tasks = load_tasks()
+        self.frames: dict[str, np.ndarray] = {}
+        self.qpos: dict[str, np.ndarray] = {}
+        self.active = False
+        self.task = ""
+        self.plan: Plan | None = None
+        self.cmd: dict[str, np.ndarray] = {}
+        self.inflight = False
+        self.retry_at = 0.0
+        self.missing_warned = 0.0
+        self.last_tick = None
+        self.lock = threading.Lock()
+        log(f"policy {self.spec.get('checkpoint')}: {len(self.cameras)} cameras "
+            f"{list(self.cameras.values())}, chunk {self.spec['prediction_steps']} @ {self.fps:g} Hz, "
+            f"replan every <= {MAX_EXEC_S}s, speed cap {MAX_SPEED} rad/s")
+
+    @staticmethod
+    def _wait_for_server() -> dict:
+        warned = False
+        while True:
+            try:
+                with urllib.request.urlopen(f"{SERVER}/spec", timeout=2) as r:
+                    return json.load(r)
+            except (urllib.error.URLError, OSError):
+                if not warned:
+                    log(f"waiting for policy-server at {SERVER} ...")
+                    warned = True
+                time.sleep(1)
+
+    # --- episode control -------------------------------------------------
+    def on_command(self, command: str, metadata: dict) -> None:
+        if command == "start":
+            i = int(metadata.get("task_index", 0))
+            self.task = self.tasks[i] if i < len(self.tasks) else ""
+            with self.lock:
+                self.plan, self.active = None, True
+            self.cmd = {s: q.copy() for s, q in self.qpos.items()}
+            threading.Thread(target=self._post, args=("/reset", b""), daemon=True).start()
+            log(f"START: running policy, task {i}: {self.task!r}")
+        elif command in ("success", "fail", "cancel"):
+            with self.lock:
+                self.plan, self.active = None, False
+            log(f"{command.upper()}: policy stopped, arms hold their last target")
+
+    # --- inference -------------------------------------------------------
+    def _post(self, path: str, body: bytes) -> bytes:
+        req = urllib.request.Request(f"{SERVER}{path}", data=body, method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.read()
+
+    def _observation(self) -> bytes | None:
+        missing = [c for c in self.cameras.values() if c not in self.frames]
+        missing += [f"state_{s}" for s in SIDES if s not in self.qpos]
+        if missing:
+            now = time.monotonic()
+            if now - self.missing_warned > 5:
+                log(f"waiting for inputs the policy needs: {missing}")
+                self.missing_warned = now
+            return None
+        state = np.zeros(len(self.state_map), np.float32)
+        for k, m in enumerate(self.state_map):
+            if m is not None:
+                state[k] = self.qpos[m[0]][m[1]]
+        arrays = {self.state_name: state, "task": np.array(self.task)}
+        for feature, input_id in self.cameras.items():
+            arrays[f"image/{feature}"] = self.frames[input_id]
+        buf = io.BytesIO()
+        np.savez(buf, **arrays)
+        return buf.getvalue()
+
+    def _request(self, body: bytes, t0: float) -> None:
+        try:
+            out = np.load(io.BytesIO(self._post("/act", body)), allow_pickle=False)
+            plan = Plan(t0, out["actions"], self.fps)
+            with self.lock:
+                if self.active:
+                    self.plan = plan
+        except Exception as exc:  # keep running; hold position until a chunk arrives
+            log(f"inference failed: {exc!r}")
+            self.retry_at = time.monotonic() + 0.5
+        finally:
+            self.inflight = False
+
+    def maybe_request(self, now: float) -> None:
+        if not self.active or self.inflight or now < self.retry_at:
+            return
+        with self.lock:
+            plan = self.plan
+        if plan is not None and plan.remaining(now) > REFILL_S:
+            return
+        body = self._observation()
+        if body is None:
+            return
+        self.inflight = True
+        threading.Thread(target=self._request, args=(body, now), daemon=True).start()
+
+    # --- control ---------------------------------------------------------
+    def on_tick(self, node: dora.Node) -> None:
+        now = time.monotonic()
+        dt = 0.004 if self.last_tick is None else min(now - self.last_tick, 0.05)
+        self.last_tick = now
+        self.maybe_request(now)
+        with self.lock:
+            plan = self.plan if self.active else None
+        target = plan.at(now) if plan is not None else None
+        if target is None:
+            return  # nothing to play: the followers hold their last target
+        for side in SIDES:
+            if side not in self.cmd:
+                if side not in self.qpos:
+                    return
+                self.cmd[side] = self.qpos[side].copy()
+        goal = {s: self.cmd[s].copy() for s in SIDES}
+        for k, m in enumerate(self.action_map):
+            if m is not None:
+                goal[m[0]][m[1]] = target[k]
+        step = MAX_SPEED * dt
+        ts = {"timestamp": time.time_ns()}
+        for side in SIDES:
+            self.cmd[side] = self.cmd[side] + np.clip(goal[side] - self.cmd[side], -step, step)
+            node.send_output(f"follower_position_{side}", pa.array(self.cmd[side], type=pa.float32()), ts)
+
+
+def main():
+    leader = PolicyLeader()
+    node = dora.Node()
+    for event in node:
+        if event["type"] == "STOP":
+            break
+        if event["type"] != "INPUT":
+            continue
+        eid = event["id"]
+        if eid == "tick":
+            leader.on_tick(node)
+        elif eid.startswith("camera_"):
+            leader.frames[eid] = as_jpeg(event["value"], event["metadata"])
+        elif eid in ("state_right", "state_left"):
+            leader.qpos[eid.split("_", 1)[1]] = qpos_of(event["value"])
+        elif eid == "command":
+            command = event["value"][0].as_py()
+            if command == "quit":
+                break
+            leader.on_command(command, event["metadata"])
+
+
+if __name__ == "__main__":
+    main()

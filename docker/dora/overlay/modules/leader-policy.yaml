@@ -1,0 +1,62 @@
+# LEADER=policy: a LeRobot policy (served by policy-server in the
+# openarm-lerobot container) drives the followers. Started with run-policy,
+# which uses a generated dataflow-policy.yaml: on top of the common leader
+# inputs this leader also gets the wrist and ceiling cameras, the arm states and the UI
+# commands (Start!/Success/Fail/Cancel start and stop the policy).
+module:
+  name: leader-policy
+  inputs:
+    - tick
+    - camera_head_left
+    - camera_head_right
+    - camera_wrist_left
+    - camera_wrist_right
+    - camera_ceiling
+    - state_right
+    - state_left
+    - command
+  outputs:
+    - follower_position_right
+    - follower_position_left
+    - pose_right
+    - pose_left
+    - joystick_y_left
+    - button_a
+    - button_b
+    - button_x
+    - vr_receive_times
+    - ker_position
+    - metadata
+
+nodes:
+  - id: policy
+    path: /opt/openarm-bin/dora-openarm-policy
+    env:
+      METADATA_FILE: "metadata_${ROBOT:-dummy}.yaml"
+      POLICY_SERVER: "${POLICY_SERVER:-http://127.0.0.1:8765}"
+      POLICY_REFILL_S: "${POLICY_REFILL_S:-0.3}"
+      POLICY_MAX_EXEC_S: "${POLICY_MAX_EXEC_S:-1.0}"
+      POLICY_MAX_SPEED: "${POLICY_MAX_SPEED:-1.0}"
+    inputs:
+      tick: _mod/tick
+      camera_head_left: _mod/camera_head_left
+      camera_head_right: _mod/camera_head_right
+      camera_wrist_left: _mod/camera_wrist_left
+      camera_wrist_right: _mod/camera_wrist_right
+      camera_ceiling: _mod/camera_ceiling
+      state_right: _mod/state_right
+      state_left: _mod/state_left
+      command: _mod/command
+    outputs:
+      - follower_position_right
+      - follower_position_left
+      # Not sent by the policy leader.
+      - pose_right
+      - pose_left
+      - joystick_y_left
+      - button_a
+      - button_b
+      - button_x
+      - vr_receive_times
+      - ker_position
+      - metadata
