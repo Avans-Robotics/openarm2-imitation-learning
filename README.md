@@ -105,7 +105,10 @@ keyboard focus):
 | 2 (`b`) | Arm stop/start (UI keeps running) | Quit |
 | 3 (`c`) | Start! / Success | Skip task |
 
-Pedal 2 is swapped from upstream (UI patch 03). About 5 s after Success/Fail
+Pedal 2 is swapped from upstream (UI patch 03). A big blinking banner above
+the cameras ("STOP THE SESSION") appears within ~3 s when a camera stops
+delivering images, or when the recorder stops saving a camera's images during
+an episode (UI patch 05). About 5 s after Success/Fail
 the UI checks the saved episode (images from every camera, arm states); if
 anything is missing a red banner says so: quit and restart before recording
 more. A new session continues the episode numbering of an existing dataset.

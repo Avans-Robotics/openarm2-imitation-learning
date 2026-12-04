@@ -1,0 +1,113 @@
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-12-04 15:33:48.151711541 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-12-04 15:35:10.526045488 +0100
+@@ -68,6 +68,8 @@
+     arm_status_left: str = "stopped"
+     # Shown as a red banner, e.g. when a saved episode turned out incomplete.
+     warning: str = ""
++    # Live problems (camera or recorder stopped), shown above the cameras.
++    live_warning: str = ""
+ 
+ 
+ state = State()
+@@ -418,6 +420,57 @@
+ MAIN_LOOP = None
+ 
+ 
++CAMERA_STOPPED_AFTER_S = 2.0
++RECORDER_STOPPED_AFTER_S = 3.0
++
++
++async def _watch_live() -> None:
++    """Warn as soon as a camera or the recorder stops.
++
++    Cameras: an input that delivered frames and then got none for
++    CAMERA_STOPPED_AFTER_S. Recorder: while an episode is recorded, the image
++    count of a camera folder of that episode on disk must keep growing.
++    """
++    saved: dict[str, tuple[int, float]] = {}  # camera -> (file count, last growth)
++    episode_seen = None
++    while state.running:
++        await asyncio.sleep(1)
++        now = time.time()
++        stopped, unsaved = [], []
++        for name in CAMERA_INPUTS:
++            series = camera_timestamps[name]
++            if name in seen_inputs and series and now - series[-1] > CAMERA_STOPPED_AFTER_S:
++                stopped.append(name.removeprefix("camera_"))
++        if state.collecting:
++            ep = _dataset_dir() / "episodes" / str(state.episode_number)
++            if episode_seen != state.episode_number:
++                episode_seen, saved = state.episode_number, {}
++            for name in CAMERA_INPUTS:
++                if name not in seen_inputs:
++                    continue
++                cam = name.removeprefix("camera_")
++                try:
++                    count = sum(1 for _ in (ep / "cameras" / cam).iterdir())
++                except OSError:
++                    count = 0
++                last = saved.get(cam)
++                if last is None or count > last[0]:
++                    saved[cam] = (count, now)
++                elif now - last[1] > RECORDER_STOPPED_AFTER_S:
++                    unsaved.append(cam)
++        else:
++            episode_seen, saved = None, {}
++        problems = ([f"camera stopped: {', '.join(stopped)}"] if stopped else []) + \
++                   ([f"recorder not saving: {', '.join(unsaved)}"] if unsaved else [])
++        text = ("STOP THE SESSION \u2014 " + " \u00b7 ".join(problems) +
++                ". Recordings are incomplete: quit (hold pedal 2) and restart.") if problems else ""
++        if text != state.live_warning:  # the page reloads on every change
++            if text:
++                print("LIVE WARNING: " + text, flush=True)
++            state.live_warning = text
++            await _notify_state_changed()
++
++
+ def _schedule_episode_check(number: int) -> None:
+     if MAIN_LOOP is not None:
+         asyncio.run_coroutine_threadsafe(_check_episode(number), MAIN_LOOP)
+@@ -737,6 +790,7 @@
+     # Bring the arm(s) up on boot. dora-openarm no longer auto-starts
+     _command_arm_start()
+     retry_task = asyncio.create_task(_retry_boot_arm_start())  # noqa: F841
++    watch_task = asyncio.create_task(_watch_live())  # noqa: F841
+     last_values = {}
+     while state.running:
+         if node.is_empty():
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html	2026-12-04 15:33:48.151673101 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html	2026-12-04 15:33:48.165406760 +0100
+@@ -277,6 +277,21 @@
+       .bus-badge.warn { background: #33290a; color: #ffcc00; }
+       .bus-badge.error { background: #3a0d16; color: #ff3355; }
+ 
++      .live-warning {
++        background: #d50000;
++        color: #fff;
++        font-size: 1.6rem;
++        font-weight: bold;
++        line-height: 1.3;
++        padding: 1.2rem 1.5rem;
++        margin: 1rem auto;
++        max-width: 960px;
++        border: 4px solid #ffeb3b;
++        border-radius: 8px;
++        text-align: center;
++        animation: live-warning-blink 1s step-start infinite;
++      }
++      @keyframes live-warning-blink { 50% { border-color: #d50000; } }
+       .episode-warning {
+         background: #b00020;
+         color: #fff;
+@@ -368,6 +383,9 @@
+       </form>
+     {% endif -%}
+ 
++    {% if state.live_warning -%}
++    <div class="live-warning">{{ state.live_warning }}</div>
++    {% endif -%}
+     <div class="camera-preview">
+       <div class="camera-stats-title">Camera preview</div>
+       <div class="camera-preview-grid">
