@@ -120,11 +120,15 @@ nodes:
   # frame rate, so 3840x1080 (30 fps) is used; 2560x720 comes out scrambled.
   # HEAD_CAMERA is set by run-ker-teleop (the ZED's /dev/videoN, found by name
   # in sysfs).
+  # dora-v4l2-capture (native, docker/dora/nodes) instead of
+  # opencv-video-capture: it drops the frames the USB driver flags as faulty
+  # (the ZED's marginal link gives ~2-3% of them; OpenCV passes them on as
+  # green lines / shifted bands).
   - id: head-stereo
-    path: ../opencv-video-capture
+    path: /usr/local/bin/dora-v4l2-capture
     env:
       CAPTURE_PATH: "$HEAD_CAMERA"
-      ENCODING: "bgr8"
+      CAPTURE_FPS: 30
       IMAGE_HEIGHT: 1080
       IMAGE_WIDTH: 3840
     inputs:

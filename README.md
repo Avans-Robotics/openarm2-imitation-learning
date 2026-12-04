@@ -179,6 +179,14 @@ Cancel** stops the policy and the arms hold. Stop Arm / Quit work as always.
 - **ZED Mini** must be on a laptop USB 3 port, not a hub: on USB 2 only its IMU
   appears, on the shared hub frames tear. Each UVC mode is only clean at its
   maximum frame rate, so 3840×1080 @ 30 fps (1920×1080 per eye) is used.
+- **ZED frame errors.** The ZED's USB 3 link is marginal: the uvcvideo driver
+  flags ~3% of its frames as faulty in the dora pipeline (more under CPU load).
+  OpenCV passes those on as green lines / shifted bands, so the head camera
+  uses `dora-v4l2-capture` (docker/dora/nodes, Rust), which drops flagged and
+  incomplete frames: 0 damaged frames in a 2-minute pipeline test, 29 fps.
+  Check cameras with `camera-pipeline-test rust|opencv [seconds]` (dora
+  container, no arms) or natively with `tools/camcheck`. Keep the ZED directly
+  on a laptop USB-C port and the Arducams on the hub in the other one.
 - **Quit with UI tabs open** can take ~20 s: uvicorn waits for the browser's
   live-update connections. Close the UI tab after Quit.
 - The dora logs are full of `event channel full` / `queue size limit` warnings

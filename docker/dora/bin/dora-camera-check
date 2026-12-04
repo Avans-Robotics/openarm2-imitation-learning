@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""dora node: check the camera images that reach downstream nodes.
+
+Counts frames per input and detects damaged ones the same way as camcheck:
+a horizontal band that differs from BOTH neighbouring frames while those two
+agree (catches green lines and shifted/garbled bands, ignores motion). Prints
+a summary every 30 s and at the end.
+"""
+import collections
+import time
+
+import cv2
+import dora
+import numpy as np
+
+BANDS = 27
+
+
+def gray_small(value, metadata) -> np.ndarray | None:
+    data = value.to_numpy(zero_copy_only=False)
+    enc = str(metadata.get("encoding", "jpeg")).lower()
+    if enc in ("jpeg", "jpg"):
+        img = cv2.imdecode(data, cv2.IMREAD_GRAYSCALE)
+    else:
+        img = cv2.cvtColor(data.reshape(int(metadata["height"]), int(metadata["width"]), 3), cv2.COLOR_BGR2GRAY)
+    if img is None:
+        return None
+    return cv2.resize(img, (480, 270), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def band_means(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return np.abs(a - b).reshape(BANDS, -1).mean(axis=1)
+
+
+class Stream:
+    def __init__(self):
+        self.n, self.bad, self.undecodable, self.t0 = 0, 0, 0, None
+        self.win = collections.deque(maxlen=3)
+
+    def add(self, g):
+        self.t0 = self.t0 or time.monotonic()
+        self.n += 1
+        if g is None:
+            self.undecodable += 1
+            return
+        self.win.append(g)
+        if len(self.win) == 3:
+            a, b, c = self.win
+            hit = (band_means(b, a) > 12) & (band_means(b, c) > 12) & (band_means(a, c) < 6)
+            self.bad += bool(hit.any())
+
+    def summary(self, name):
+        el = max(time.monotonic() - (self.t0 or time.monotonic()), 1e-6)
+        pct = 100 * self.bad / max(self.n, 1)
+        return f"{name:12} {self.n:6d} frames {self.n / el:5.1f} fps | damaged {self.bad} ({pct:.2f}%)" + (
+            f" | undecodable {self.undecodable}" if self.undecodable else "")
+
+
+def main():
+    streams = collections.defaultdict(Stream)
+    last = time.monotonic()
+    node = dora.Node()
+    for event in node:
+        if event["type"] == "STOP":
+            break
+        if event["type"] != "INPUT":
+            continue
+        streams[event["id"]].add(gray_small(event["value"], event["metadata"]))
+        if time.monotonic() - last > 30:
+            last = time.monotonic()
+            print("[camera-check] " + " || ".join(s.summary(k) for k, s in sorted(streams.items())), flush=True)
+    print("[camera-check] FINAL", flush=True)
+    for k, s in sorted(streams.items()):
+        print("[camera-check] " + s.summary(k), flush=True)
+
+
+if __name__ == "__main__":
+    main()

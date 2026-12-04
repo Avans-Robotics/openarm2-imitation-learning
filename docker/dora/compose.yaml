@@ -5,6 +5,7 @@ services:
       dockerfile: ../docker/dora/Dockerfile
       additional_contexts:
         patches: ./patches
+        camnode-src: ./nodes/dora-v4l2-capture
     image: openarm-dora:latest
     container_name: openarm-dora
     # Host network: SocketCAN (can0/can1) and the UI on http://localhost:8000.

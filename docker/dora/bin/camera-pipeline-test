@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Camera-only dora test (no arms): head ZED + stereo splitter + both wrist
+# Arducams, each camera in its own process like the real dataflow, and a
+# checker node counting damaged frames as they reach downstream nodes.
+#
+#   camera-pipeline-test rust   [seconds]   # dora-v4l2-capture (drops faulty frames)
+#   camera-pipeline-test opencv [seconds]   # opencv-video-capture (current upstream node)
+#
+# Devices are found by name (ZED-M) and by USB port (the two Arducams).
+set -euo pipefail
+mode=${1:-rust}; secs=${2:-120}
+cd /opt/dora-openarm-data-collection
+
+zed=""; arducams=()
+for d in /sys/class/video4linux/video*; do
+  [[ "$(cat "$d/index")" == 0 ]] || continue
+  case "$(cat "$d/name")" in
+    *ZED*) zed=/hostdev/$(basename "$d") ;;
+    *Arducam*) arducams+=("/hostdev/$(basename "$d")") ;;
+  esac
+done
+[[ -n "$zed" && ${#arducams[@]} -ge 2 ]] || { echo "need the ZED and two Arducams (found zed='$zed' arducams=${arducams[*]:-})"; exit 1; }
+
+cam() {  # cam <id> <device> <w> <h> <fps> [extra env lines]
+  if [[ "$mode" == rust ]]; then
+    cat <<EOF
+  - id: $1
+    path: /usr/local/bin/dora-v4l2-capture
+    env: {CAPTURE_PATH: "$2", IMAGE_WIDTH: "$3", IMAGE_HEIGHT: "$4", CAPTURE_FPS: "$5", CONVERT_THREADS: "${CONVERT_THREADS:-2}"}
+    inputs: {tick: dora/timer/millis/33}
+    outputs: [image]
+EOF
+  else
+    cat <<EOF
+  - id: $1
+    path: opencv-video-capture
+    env: {CAPTURE_PATH: "$2", IMAGE_WIDTH: "$3", IMAGE_HEIGHT: "$4", ENCODING: "bgr8"}
+    inputs: {tick: dora/timer/millis/33}
+    outputs: [image]
+EOF
+  fi
+}
+
+flow=camera-test-$mode.yaml
+{
+  echo "nodes:"
+  cam head-stereo "$zed" 3840 1080 30
+  cat <<EOF
+  - id: head-stereo-splitter
+    path: dora-opencv-image-splitter
+    env: {SPLIT_MODE: "vertical", NUM_SPLITS: "2", JPEG_QUALITY: "90", IMAGE_HEIGHT: "1080", IMAGE_WIDTH: "3840"}
+    inputs: {image: head-stereo/image}
+    outputs: [image_0, image_1]
+EOF
+  cam wrist-a "${arducams[0]}" 960 600 60
+  cam wrist-b "${arducams[1]}" 960 600 60
+  cat <<EOF
+  - id: check
+    path: /opt/openarm-bin/dora-camera-check
+    inputs:
+      head_left: {source: head-stereo-splitter/image_0, queue_size: 4}
+      head_right: {source: head-stereo-splitter/image_1, queue_size: 4}
+      wrist_a: {source: wrist-a/image, queue_size: 4}
+      wrist_b: {source: wrist-b/image, queue_size: 4}
+EOF
+} > "$flow"
+
+echo ">>> $mode capture, ${secs}s: ZED $zed, Arducams ${arducams[*]}"
+dora run "$flow" --uv > /tmp/$flow.log 2>&1 &
+pid=$!
+sleep "$secs"
+kill -INT "$pid" 2>/dev/null || true
+wait "$pid" 2>/dev/null || true
+grep -E "camera-check\] (FINAL|[a-z])" /tmp/$flow.log | sed 's/.*\[camera-check\] //' | sed -n '/FINAL/,$p' | tail -n +2
+grep -E "v4l2-capture\]" /tmp/$flow.log | tail -3 | sed 's/.*\[v4l2-capture\]/[v4l2-capture]/'
+grep -i -E "traceback|error:" /tmp/$flow.log | grep -v -i -E "event channel|queue size" | head -5 || true

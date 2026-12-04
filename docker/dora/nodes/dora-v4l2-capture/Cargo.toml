@@ -1,0 +1,14 @@
+[package]
+name = "dora-v4l2-capture"
+version = "0.1.0"
+edition = "2021"
+description = "dora camera node: V4L2 YUYV capture that drops frames the driver flags as faulty or incomplete"
+
+[dependencies]
+# Must match the dora runtime in the openarm-dora image (dora-cli 1.0.1).
+dora-node-api = "=1.0.1"
+v4l = "0.14"
+rayon = "1"
+
+[profile.release]
+opt-level = 3
