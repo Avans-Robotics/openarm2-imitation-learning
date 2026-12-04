@@ -16,8 +16,8 @@ location: Lab
 operator: Tester
 
 tasks:
-  - prompt: Pick blocks, put them together and place in the middle
-    description: Pick up the blocks on the table, join them together and place the assembly in the middle of the table.
+  - prompt: Put tape in box and close box
+    description: Pick up the roll of tape, put it in the box and close the box.
 
 equipment:
   id: Test
