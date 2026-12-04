@@ -125,6 +125,34 @@ fn stream_session(path: &str, w: usize, h: usize, fps: u32, shared: &Arc<(Mutex<
     }
 }
 
+/// Recovery for a camera that streams no frames: briefly stream a DIFFERENT
+/// YUYV mode, then the caller reopens the configured one. The Arducam B0495
+/// firmware has been seen to hang in its 960x600 mode (no frames, no kernel
+/// error, reopening doesn't help); switching to another mode and back fixes
+/// it (OpenCV did this by accident when probing formats).
+fn mode_flip(path: &str, w: usize, h: usize) -> std::io::Result<(u32, u32)> {
+    let dev = Device::with_path(path)?;
+    let yuyv = FourCC::new(b"YUYV");
+    let other = dev
+        .enum_framesizes(yuyv)?
+        .into_iter()
+        .flat_map(|s| s.size.to_discrete())
+        .map(|d| (d.width, d.height))
+        .find(|&(fw, fh)| (fw as usize, fh as usize) != (w, h))
+        .ok_or_else(|| std::io::Error::other("no other YUYV mode to switch to"))?;
+    let mut fmt = dev.format()?;
+    fmt.width = other.0;
+    fmt.height = other.1;
+    fmt.fourcc = yuyv;
+    dev.set_format(&fmt)?;
+    let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 2)?;
+    stream.set_timeout(Duration::from_secs(2));
+    for _ in 0..3 {
+        stream.next()?;
+    }
+    Ok(other)
+}
+
 /// Keep the camera streaming: a stalled or failed stream is closed and
 /// reopened (the Arducams have been seen to stop delivering frames without
 /// any kernel error). Gives up after GIVE_UP without a working stream.
@@ -144,7 +172,17 @@ fn capture_loop(path: String, w: usize, h: usize, fps: u32, shared: Arc<(Mutex<L
         }
         let what = if err.kind() == std::io::ErrorKind::TimedOut { "stalled (no frame)".to_string() } else { err.to_string() };
         stats.lock().unwrap().restarts += 1;
-        eprintln!("[v4l2-capture] {path}: {what}; restarting stream");
+        // A stall gets the mode switch first; plain reopening alone does not
+        // revive a hung Arducam.
+        let flip = if got_frames && err.kind() != std::io::ErrorKind::TimedOut {
+            String::new()
+        } else {
+            match mode_flip(&path, w, h) {
+                Ok((fw, fh)) => format!(" (after a {fw}x{fh} mode switch)"),
+                Err(e) => format!(" (mode switch failed: {e})"),
+            }
+        };
+        println!("[v4l2-capture] {path}: {what}; restarting stream{flip}");
         thread::sleep(Duration::from_millis(200));
     }
     let (lock, cv) = &*shared;

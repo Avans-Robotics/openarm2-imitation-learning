@@ -1,0 +1,74 @@
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-12-04 12:30:41.000000000 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-12-04 14:07:52.432772932 +0100
+@@ -404,6 +404,32 @@
+     node.send_output("arm_command", pa.array(["stop"]))
+ 
+ 
++# Number of arm start/stop commands sent from the UI (buttons, pedal). The
++# boot-time retry below backs off as soon as the operator commanded the arms.
++operator_arm_commands = 0
++
++# dora can drop the single boot-time "start" while the followers' input
++# channels are still flooded at start-up ("event channel full; dropping zenoh
++# input"); both arms then stay "stopped". A follower only reports "started"
++# after its ~6 s start move and RE-RUNS stop+start when it gets "start" while
++# running, so retry only when BOTH arms still report "stopped" well after that
++# move, and never after an operator command.
++BOOT_START_RETRY_AFTER_S = 15.0
++BOOT_START_RETRIES = 2
++
++
++async def _retry_boot_arm_start():
++    for attempt in range(1, BOOT_START_RETRIES + 1):
++        await asyncio.sleep(BOOT_START_RETRY_AFTER_S)
++        if not state.running or operator_arm_commands:
++            return
++        if state.arm_status_right != "stopped" or state.arm_status_left != "stopped":
++            return
++        print(f"Both arms still stopped {BOOT_START_RETRY_AFTER_S:.0f} s after boot: "
++              f"resending start ({attempt}/{BOOT_START_RETRIES})", flush=True)
++        _command_arm_start()
++
++
+ @app.get("/", response_class=HTMLResponse)
+ def _root(request: Request):
+     """Render the main HTML."""
+@@ -611,6 +637,8 @@
+ @app.post("/arm/start")
+ def _arm_start(request: Request):
+     """Start (power on) the arm(s)."""
++    global operator_arm_commands
++    operator_arm_commands += 1
+     _command_arm_start()
+     return RedirectResponse(request.url_for("_root"), 303)
+ 
+@@ -618,6 +646,8 @@
+ @app.post("/arm/stop")
+ def _arm_stop(request: Request):
+     """Pause (stop) the arm(s)."""
++    global operator_arm_commands
++    operator_arm_commands += 1
+     _command_arm_stop()
+     return RedirectResponse(request.url_for("_root"), 303)
+ 
+@@ -636,6 +666,7 @@
+     """Quit the Web application when this dataflow is stopped."""
+     # Bring the arm(s) up on boot. dora-openarm no longer auto-starts
+     _command_arm_start()
++    retry_task = asyncio.create_task(_retry_boot_arm_start())  # noqa: F841
+     last_values = {}
+     while state.running:
+         if node.is_empty():
+@@ -703,7 +734,10 @@
+ 
+ 
+ async def _main_async():
+-    config = uvicorn.Config(app, port=port, log_level="info")
++    # Don't wait for open browser tabs on Quit: their live-update connections
++    # (EventSource streams) otherwise keep uvicorn in "Waiting for connections
++    # to close" until the tab is closed.
++    config = uvicorn.Config(app, port=port, log_level="info", timeout_graceful_shutdown=2)
+     server = uvicorn.Server(config)
+ 
+     task_uvicorn = asyncio.create_task(_main_uvicorn(server))

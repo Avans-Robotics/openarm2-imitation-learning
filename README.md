@@ -191,8 +191,13 @@ Cancel** stops the policy and the arms hold. Stop Arm / Quit work as always.
   Check cameras with `camera-pipeline-test rust|opencv [seconds]` (dora
   container, no arms) or natively with `tools/camcheck`. Keep the ZED directly
   on a laptop USB-C port and the Arducams on the hub in the other one.
-- **Quit with UI tabs open** can take ~20 s: uvicorn waits for the browser's
-  live-update connections. Close the UI tab after Quit.
+- **Arms not starting.** dora can drop the UI's single boot-time arm "start"
+  while the followers' inputs are flooded at start-up (both arms stay
+  STOPPED). The UI patch resends it once 15 s after boot if both arms are
+  still stopped and nobody pressed Start/Stop Arm; or press Start Arm.
+- **Arducam hang.** An Arducam B0495 can hang in its 960x600 mode (no frames,
+  no kernel error). `dora-v4l2-capture` detects the stall after 1 s, briefly
+  streams another mode and reopens the configured one, which fixes it.
 - The dora logs are full of `event channel full` / `queue size limit` warnings
   at start-up. They are harmless.
 
