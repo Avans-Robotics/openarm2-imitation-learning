@@ -215,11 +215,15 @@ Cancel** stops the policy and the arms hold. Stop Arm / Quit work as always.
   while the followers' inputs are flooded at start-up (both arms stay
   STOPPED). The UI patch resends it once 15 s after boot if both arms are
   still stopped and nobody pressed Start/Stop Arm; or press Start Arm.
-- **Recorder lost cameras/arm states (unsolved).** In one live session the
-  recorder stopped receiving camera images and arm states after 4 episodes
-  while KER actions kept being recorded. Not reproduced with the dummy robot
-  or a synthetic load test (`docker/dora/test/recorder-load.yaml`); the UI
-  now flags such episodes right away and `convert-dataset` skips them.
+- **Recorder lost cameras/arm states (mitigated 2026-12-04).** Sometimes an
+  episode got only KER actions. Cause found in the logs: saving an episode
+  blocked the recorder for seconds, dora then dropped its inputs ("event
+  channel full"), and after such a drop burst the camera / arm-state streams
+  occasionally never came back. Now the recorder saves in a background thread
+  (vectorised, ~0.15 s; recorder patch 06) and `run-ker-teleop` gives its
+  inputs larger buffers: 0 dropped inputs in the load test
+  (`docker/dora/test/recorder-load-test`, was 1016). The live banner and the
+  per-episode check stay as a safety net.
 - **Arducam hang.** An Arducam B0495 can hang in its 960x600 mode (no frames,
   no kernel error). `dora-v4l2-capture` detects the stall after 1 s, briefly
   streams another mode and reopens the configured one, which fixes it.

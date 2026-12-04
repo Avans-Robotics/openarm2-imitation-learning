@@ -1,0 +1,107 @@
+diff -ruN a/nodes/dora-openarm-dataset-recorder/src/dora_openarm_dataset_recorder/main.py b/nodes/dora-openarm-dataset-recorder/src/dora_openarm_dataset_recorder/main.py
+--- a/nodes/dora-openarm-dataset-recorder/src/dora_openarm_dataset_recorder/main.py	2026-12-04 16:19:33.676600285 +0100
++++ b/nodes/dora-openarm-dataset-recorder/src/dora_openarm_dataset_recorder/main.py	2026-12-04 16:24:33.600896213 +0100
+@@ -15,6 +15,9 @@
+ """Node to record data from OpenArm and cameras as OpenArm dataset."""
+ 
+ import argparse
++import concurrent.futures
++import threading
++import time
+ from dataclasses import dataclass, field
+ import datetime
+ import copy
+@@ -151,13 +154,14 @@
+                 "pose",
+             ]  # currently only support these fields
+             state_fields = {"timestamp": pa.array(timestamps, type=pa.timestamp("ns"))}
++            # One concatenated StructArray instead of a Python loop over every
++            # message (~15k per arm per minute): the save no longer blocks for
++            # seconds.
++            combined = pa.concat_arrays(states)
+             for field_name in field_names:
+                 if field_name not in available_field_names:
+                     continue
+-                state_fields[field_name] = pa.array(
+-                    [extract_values(s, field_name) for s in states],
+-                    type=list_type,
+-                )
++                state_fields[field_name] = combined.field(field_name).cast(list_type)
+             table = pa.table(state_fields)
+         else:
+             # if the observation is not a struct, it should be qpos.
+@@ -182,6 +186,7 @@
+         self._metadata = metadata
+         self._base_directory = self._directory / name
+         self._episode_results = []
++        self._lock = threading.Lock()
+         if self._base_directory.exists():
+             existing = self._read_existing_metadata()
+             if existing is not None:
+@@ -213,6 +218,10 @@
+ 
+     def finish_episode(self, episode):
+         """Add a finished episode to the writer."""
++        with self._lock:
++            self._finish_episode(episode)
++
++    def _finish_episode(self, episode):
+         self._episode_results.append(
+             dict(
+                 id=str(episode.number),
+@@ -224,6 +233,10 @@
+ 
+     def set_leader_ker_metadata(self, ker_metadata):
+         """Record KER leader device metadata under equipment.leader.ker."""
++        with self._lock:
++            self._set_leader_ker_metadata(ker_metadata)
++
++    def _set_leader_ker_metadata(self, ker_metadata):
+         equipment = self._metadata.setdefault("equipment", {})
+         leader = equipment.setdefault("leader", {})
+         ker = leader.setdefault("ker", {})
+@@ -373,6 +386,21 @@
+     episode = None
+     episode_writer = None
+     arm_observation_timestamp_key = None
++    # Episodes are saved by one background thread (in order), so this loop
++    # keeps draining inputs. Saving in the loop blocked it for seconds after
++    # every Success/Fail; dora then dropped inputs ("event channel full") and
++    # in live sessions the camera / arm-state streams sometimes never came
++    # back after such a burst (episodes with only KER actions).
++    saver = concurrent.futures.ThreadPoolExecutor(max_workers=1)
++
++    def save(writer, ep):
++        try:
++            t0 = time.monotonic()
++            writer.finish()
++            dataset_writer.finish_episode(ep)
++            print(f"Saved episode {ep.number} in {time.monotonic() - t0:.2f} s", flush=True)
++        except Exception as exc:  # report, keep recording
++            print(f"ERROR saving episode {ep.number}: {exc!r}", flush=True)
+ 
+     for event in node:
+         if event["type"] != "INPUT":
+@@ -389,8 +417,7 @@
+             elif command in ("success", "fail"):
+                 if command == "success":
+                     episode.success = True
+-                episode_writer.finish()
+-                dataset_writer.finish_episode(episode)
++                saver.submit(save, episode_writer, episode)
+                 episode = None
+                 episode_writer = None
+             elif command == "cancel":
+@@ -399,10 +426,10 @@
+                 episode_writer = None
+             elif command == "quit":
+                 if episode is not None:
+-                    episode_writer.finish()
+-                    dataset_writer.finish_episode(episode)
++                    saver.submit(save, episode_writer, episode)
+                     episode = None
+                     episode_writer = None
++                saver.shutdown(wait=True)  # finish pending saves before exiting
+                 break
+             continue
+ 

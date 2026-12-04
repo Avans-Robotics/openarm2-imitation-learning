@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Run the synthetic recorder load test (no hardware) and report, per episode,
+# whether arm states and camera images were saved, and how many inputs the
+# recorder dropped (dora "event channel full" / "queue size limit").
+#   recorder-load-test [episodes] [episode_seconds]
+set -euo pipefail
+eps=${1:-3}; secs=${2:-30}
+cd /opt/dora-openarm-data-collection
+rm -rf data/recorder-load-test
+cp /opt/openarm-test/recorder-load.yaml .
+EPISODES=$eps EPISODE_S=$secs GAP_S=6 timeout $(( eps * (secs + 6) + 60 )) \
+  dora run recorder-load.yaml --uv > /tmp/recorder-load.log 2>&1 || true
+python3 - <<'PY'
+import json, glob, os, re
+d = sorted(glob.glob("out/*/"), key=os.path.getmtime)[-1]
+drops = 0
+for l in open(d + "log_recorder.jsonl"):
+    m = json.loads(l).get("msg", "")
+    if "channel full" in m or "queue size" in m:
+        drops += 1
+print(f"recorder dropped inputs: {drops}")
+base = "data/recorder-load-test/dataset/episodes"
+for ep in sorted(os.listdir(base), key=int):
+    e = os.path.join(base, ep)
+    obs = all(os.path.exists(f"{e}/obs/arms/{s}/state.parquet") for s in ("right", "left"))
+    cams = {c: len(os.listdir(f"{e}/cameras/{c}")) for c in sorted(os.listdir(f"{e}/cameras"))} if os.path.isdir(f"{e}/cameras") else {}
+    print(f"episode {ep}: arm states {'ok' if obs else 'MISSING'}, images {cams or 'MISSING'}")
+PY
+rm -rf data/recorder-load-test recorder-load.yaml
