@@ -7,6 +7,7 @@ agree (catches green lines and shifted/garbled bands, ignores motion). Prints
 a summary every 30 s and at the end.
 """
 import collections
+import os
 import time
 
 import cv2
@@ -65,7 +66,16 @@ def main():
             break
         if event["type"] != "INPUT":
             continue
-        streams[event["id"]].add(gray_small(event["value"], event["metadata"]))
+        s = streams[event["id"]]
+        s.add(gray_small(event["value"], event["metadata"]))
+        snap = os.getenv("SNAPSHOT_DIR")
+        if snap and s.n == 60:  # one image per stream, ~2 s in
+            data = event["value"].to_numpy(zero_copy_only=False)
+            md = event["metadata"]
+            if str(md.get("encoding", "jpeg")).lower() in ("jpeg", "jpg"):
+                open(f"{snap}/pipeline_{event['id']}.jpg", "wb").write(data.tobytes())
+            else:
+                cv2.imwrite(f"{snap}/pipeline_{event['id']}.jpg", data.reshape(int(md["height"]), int(md["width"]), 3))
         if time.monotonic() - last > 30:
             last = time.monotonic()
             print("[camera-check] " + " || ".join(s.summary(k) for k, s in sorted(streams.items())), flush=True)

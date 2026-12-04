@@ -9,6 +9,7 @@ description = "dora camera node: V4L2 YUYV capture that drops frames the driver 
 dora-node-api = "=1.0.1"
 v4l = "0.14"
 rayon = "1"
+jpeg-encoder = "0.6"
 
 [profile.release]
 opt-level = 3

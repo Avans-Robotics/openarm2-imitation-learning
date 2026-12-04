@@ -12,7 +12,11 @@
 //!
 //! Environment: CAPTURE_PATH (device), IMAGE_WIDTH, IMAGE_HEIGHT,
 //! CAPTURE_FPS (default 30), STATS_INTERVAL_S (default 10, 0 = off),
-//! CONVERT_THREADS (default 2).
+//! CONVERT_THREADS (default 2), ENCODING (bgr8 | jpeg, default bgr8),
+//! JPEG_QUALITY (default 90).
+//!
+//! Use ENCODING=jpeg for cameras that go straight to the recorder (it saves
+//! each image as received, with the encoding as file extension).
 //!
 //! CONVERT_THREADS: the YUYV->BGR conversion runs on this many threads. Using
 //! all cores in a burst every frame made the ZED's USB errors ~3x more frequent
@@ -129,6 +133,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fps: u32 = env_num("CAPTURE_FPS", Some(30));
     let stats_every: f64 = env_num("STATS_INTERVAL_S", Some(10.0));
     let threads: usize = env_num("CONVERT_THREADS", Some(2));
+    let encoding: String = env_num("ENCODING", Some("bgr8".to_string()));
+    let quality: u8 = env_num("JPEG_QUALITY", Some(90));
+    if encoding != "bgr8" && encoding != "jpeg" {
+        return Err(format!("ENCODING must be bgr8 or jpeg, got {encoding}").into());
+    }
+    let mut bgr = if encoding == "jpeg" { vec![0u8; w * h * 3] } else { Vec::new() };
+    let mut jpeg = Vec::new();
     rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build_global()?;
 
     let shared = Arc::new((Mutex::new(Latest { yuyv: Vec::new(), id: 0, alive: true }), Condvar::new()));
@@ -169,12 +180,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 drop(latest);
 
                 let mut params = MetadataParameters::default();
-                params.insert("encoding".into(), Parameter::String("bgr8".into()));
+                params.insert("encoding".into(), Parameter::String(encoding.clone()));
                 params.insert("width".into(), Parameter::Integer(w as i64));
                 params.insert("height".into(), Parameter::Integer(h as i64));
                 params.insert("primitive".into(), Parameter::String("image".into()));
                 // Convert straight into dora's shared-memory sample (UInt8 array).
-                node.send_output_raw(output.clone(), params, w * h * 3, |out| yuyv_to_bgr(&yuyv, out, w))?;
+                if encoding == "jpeg" {
+                    yuyv_to_bgr(&yuyv, &mut bgr, w);
+                    jpeg.clear();
+                    jpeg_encoder::Encoder::new(&mut jpeg, quality)
+                        .encode(&bgr, w as u16, h as u16, jpeg_encoder::ColorType::Bgr)?;
+                    node.send_output_raw(output.clone(), params, jpeg.len(), |out| out.copy_from_slice(&jpeg))?;
+                } else {
+                    node.send_output_raw(output.clone(), params, w * h * 3, |out| yuyv_to_bgr(&yuyv, out, w))?;
+                }
                 sent += 1;
 
                 if stats_every > 0.0 && last_stats.elapsed().as_secs_f64() >= stats_every {

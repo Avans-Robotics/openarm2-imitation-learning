@@ -16,8 +16,8 @@ location: Lab
 operator: Tester
 
 tasks:
-  - prompt: Pick a spoon.
-    description: Pick a spoon on a table.
+  - prompt: Pick blocks, put them together and place in the middle
+    description: Pick up the blocks on the table, join them together and place the assembly in the middle of the table.
 
 equipment:
   id: Test
@@ -35,7 +35,7 @@ equipment:
       id: OpenArmKER
   perceptions:
     cameras:
-      wrist_left: {}
-      wrist_right: {}
+      wrist_left: {model: Arducam B0495}
+      wrist_right: {model: Arducam B0495}
       head_left: {model: ZED, stereo: left}
       head_right: {model: ZED, stereo: right}

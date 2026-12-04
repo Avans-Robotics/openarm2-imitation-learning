@@ -26,7 +26,7 @@ cam() {  # cam <id> <device> <w> <h> <fps> [extra env lines]
     cat <<EOF
   - id: $1
     path: /usr/local/bin/dora-v4l2-capture
-    env: {CAPTURE_PATH: "$2", IMAGE_WIDTH: "$3", IMAGE_HEIGHT: "$4", CAPTURE_FPS: "$5", CONVERT_THREADS: "${CONVERT_THREADS:-2}"}
+    env: {CAPTURE_PATH: "$2", IMAGE_WIDTH: "$3", IMAGE_HEIGHT: "$4", CAPTURE_FPS: "$5", CONVERT_THREADS: "${CONVERT_THREADS:-2}"${WRIST:+, ENCODING: "jpeg"}}
     inputs: {tick: dora/timer/millis/33}
     outputs: [image]
 EOF
@@ -52,11 +52,12 @@ flow=camera-test-$mode.yaml
     inputs: {image: head-stereo/image}
     outputs: [image_0, image_1]
 EOF
-  cam wrist-a "${arducams[0]}" 960 600 60
-  cam wrist-b "${arducams[1]}" 960 600 60
+  WRIST=1 cam wrist-a "${arducams[0]}" 960 600 60
+  WRIST=1 cam wrist-b "${arducams[1]}" 960 600 60
   cat <<EOF
   - id: check
     path: /opt/openarm-bin/dora-camera-check
+    env: {SNAPSHOT_DIR: "/opt/dora-openarm-data-collection/data/snapshots"}
     inputs:
       head_left: {source: head-stereo-splitter/image_0, queue_size: 4}
       head_right: {source: head-stereo-splitter/image_1, queue_size: 4}

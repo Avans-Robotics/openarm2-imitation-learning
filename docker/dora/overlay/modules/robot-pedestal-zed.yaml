@@ -13,8 +13,8 @@
 # limitations under the License.
 
 # ROBOT=pedestal-zed: real pedestal arms on CAN with THIS setup's mapping
-# (right=can1, left=can0), a ZED stereo camera as the head camera (USB/UVC)
-# and dummy test images for the wrist cameras until those are connected.
+# (right=can1, left=can0), a ZED Mini as head camera and two Arducam B0495
+# wrist cameras, all USB 3 / UVC.
 # See robot-cell.yaml for the common inputs and outputs.
 module:
   name: robot-pedestal-zed
@@ -89,16 +89,18 @@ nodes:
       - elevation_action
       - elevation_observation
 
-  # Wrist cameras: not connected yet, placeholder images. "ball" (a moving dot
-  # on black) instead of the default random noise: noise JPEGs are ~0.5 MB
-  # each and cost CPU and disk for nothing.
+  # Wrist cameras: Arducam B0495 (USB 3, YUYV only), found by USB port by
+  # run-ker-teleop (overlay/cameras.env). Captured with dora-v4l2-capture,
+  # which drops frames the USB driver flags as faulty; JPEG because the
+  # recorder stores images as received. 960x600 is the camera's 60 fps mode.
   - id: wrist-right
-    path: ../dora-openarm-dummy-camera
-    env: &dummy_camera_env
-      PATTERN: "ball"
-      ENCODING: "jpeg"
+    path: /usr/local/bin/dora-v4l2-capture
+    env:
+      CAPTURE_PATH: "$WRIST_RIGHT_CAMERA"
+      CAPTURE_FPS: 60
       IMAGE_HEIGHT: 600
       IMAGE_WIDTH: 960
+      ENCODING: "jpeg"
       JPEG_QUALITY: 90
     inputs:
       tick: _mod/camera_tick
@@ -106,8 +108,14 @@ nodes:
       - image
 
   - id: wrist-left
-    path: ../dora-openarm-dummy-camera
-    env: *dummy_camera_env
+    path: /usr/local/bin/dora-v4l2-capture
+    env:
+      CAPTURE_PATH: "$WRIST_LEFT_CAMERA"
+      CAPTURE_FPS: 60
+      IMAGE_HEIGHT: 600
+      IMAGE_WIDTH: 960
+      ENCODING: "jpeg"
+      JPEG_QUALITY: 90
     inputs:
       tick: _mod/camera_tick
     outputs:

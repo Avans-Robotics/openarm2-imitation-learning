@@ -24,6 +24,30 @@ export LEADER=${LEADER:-ker} ROBOT
 if [[ "$ROBOT" == pedestal-zed ]]; then
   [[ -n "$HEAD_CAMERA" ]] || { echo "ROBOT=pedestal-zed but no ZED camera found"; exit 1; }
   echo ">>> ZED head camera: $HEAD_CAMERA ($(cat /sys/class/video4linux/$(basename "$HEAD_CAMERA")/name))"
+  # Wrist cameras by USB port (overlay/cameras.env): same serial on both.
+  source /opt/openarm-overlay/cameras.env
+  wrist_camera() {  # wrist_camera <port> -> /hostdev/videoN of the Arducam on that port
+    local link dev
+    for link in /hostdev/v4l/by-path/*-usb-0:"$1":1.0-video-index0; do
+      [[ -e "$link" && "$link" != *usbv* ]] || continue
+      dev=$(basename "$(readlink -f "$link")")
+      grep -qi arducam "/sys/class/video4linux/$dev/name" && { echo "/hostdev/$dev"; return; }
+    done
+  }
+  WRIST_LEFT_CAMERA=$(wrist_camera "$WRIST_LEFT_PORT")
+  WRIST_RIGHT_CAMERA=$(wrist_camera "$WRIST_RIGHT_PORT")
+  if [[ -z "$WRIST_LEFT_CAMERA" || -z "$WRIST_RIGHT_CAMERA" ]]; then
+    echo ">>> Wrist camera missing (left port $WRIST_LEFT_PORT: ${WRIST_LEFT_CAMERA:-none}," \
+         "right port $WRIST_RIGHT_PORT: ${WRIST_RIGHT_CAMERA:-none}). Arducams found:"
+    for d in /sys/class/video4linux/video*; do
+      grep -qi arducam "$d/name" && [[ "$(cat "$d/index")" == 0 ]] &&
+        ls -l /hostdev/v4l/by-path/ | grep -v usbv | grep "$(basename "$d")$" | awk '{print "    " $9}'
+    done
+    echo "    Fix the ports in docker/dora/overlay/cameras.env, or plug the cameras back."
+    exit 1
+  fi
+  export WRIST_LEFT_CAMERA WRIST_RIGHT_CAMERA
+  echo ">>> wrist cameras: left $WRIST_LEFT_CAMERA (port $WRIST_LEFT_PORT), right $WRIST_RIGHT_CAMERA (port $WRIST_RIGHT_PORT)"
 elif [[ "$ROBOT" == pedestal-nocam ]]; then
   echo ">>> No ZED camera found: using dummy head images (ROBOT=pedestal-nocam)"
 fi

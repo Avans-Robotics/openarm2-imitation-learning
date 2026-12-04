@@ -15,7 +15,7 @@ driver (`peak_usb`, in the mainline kernel).
 | CAN | PEAK PCAN-USB Pro FD, SocketCAN, CAN FD 1 Mbps / 5 Mbps |
 | Leader | OpenArm KER 2.0 (M5Stack CoreS3, USB `303a:4002`), firmware 2.0.0 |
 | Head camera | Stereolabs ZED Mini, used as a plain UVC webcam (no ZED SDK) |
-| Wrist cameras | Not connected yet (shown as placeholder images) |
+| Wrist cameras | 2× Arducam B0495 (USB 3, YUYV), on a USB 3.2 hub; told apart by USB port (same serial), see `docker/dora/overlay/cameras.env` |
 | Laptop | Ubuntu, NVIDIA RTX PRO 5000 Blackwell Laptop GPU (24 GB) |
 
 > **CAN mapping is the reverse of the docs on this setup: right arm = `can1`,
