@@ -122,7 +122,8 @@ if [[ "$ROBOT" != dummy && "$ROBOT" != mujoco ]]; then
     cat <<'EOF'
 
 >>> REAL ARMS, POLICY CONTROL. As soon as the dataflow starts, the UI powers
-    BOTH arms on and they move to the start pose (elbows ~90 deg) within ~2 s.
+    BOTH arms on and they move to the start pose in ~6 s (arms out to the side
+    first, then elbows to ~90 deg, then in).
     The policy moves the arms only after "Start!" in the UI: each arm first
     creeps (~0.25 rad/s) to the policy's pose, then follows the policy
     (speed-capped). Success/Fail/Cancel stops the policy (arms hold).
@@ -132,7 +133,8 @@ EOF
     cat <<'EOF'
 
 >>> REAL ARMS. As soon as the dataflow starts, the UI powers BOTH arms on and
-    they move to the start pose (elbows ~90 deg) within ~2 s.
+    they move to the start pose in ~6 s: arms OUT TO THE SIDE first, then
+    elbows to ~90 deg, then in (keep the space next to the robot clear).
     Then squeeze a KER gripper: that follower slowly aligns to the KER pose
     (~0.25 rad/s) and then follows it live.
     Stop: "Stop Arm" / "Quit" in the UI, or Ctrl-C here.

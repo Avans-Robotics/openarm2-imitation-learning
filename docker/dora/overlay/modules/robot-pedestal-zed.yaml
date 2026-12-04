@@ -47,7 +47,7 @@ module:
 nodes:
   - id: right
     path: ../dora-openarm
-    args: "--side right --align-trigger gripper --config openarm_pedestal --can-interface can1"
+    args: "--side right --align-trigger gripper --config /opt/openarm-overlay/openarm_pedestal_safe.yaml --can-interface can1"
     inputs:
       # Event ID is only used. Event value isn't used.
       request_state: _mod/position_right
@@ -59,7 +59,7 @@ nodes:
 
   - id: left
     path: ../dora-openarm
-    args: "--side left --align-trigger gripper --config openarm_pedestal --can-interface can0"
+    args: "--side left --align-trigger gripper --config /opt/openarm-overlay/openarm_pedestal_safe.yaml --can-interface can0"
     inputs:
       request_state: _mod/position_left
       move_position: _mod/position_left
@@ -92,12 +92,13 @@ nodes:
   # Wrist cameras: Arducam B0495 (USB 3, YUYV only), found by USB port by
   # run-ker-teleop (overlay/cameras.env). Captured with dora-v4l2-capture,
   # which drops frames the USB driver flags as faulty; JPEG because the
-  # recorder stores images as received. 960x600 is the camera's 60 fps mode.
+  # recorder stores images as received. 960x600 at 30 fps (its 60 fps mode
+  # doubles the USB load and disturbs the ZED more).
   - id: wrist-right
     path: /usr/local/bin/dora-v4l2-capture
     env:
       CAPTURE_PATH: "$WRIST_RIGHT_CAMERA"
-      CAPTURE_FPS: 60
+      CAPTURE_FPS: 30
       IMAGE_HEIGHT: 600
       IMAGE_WIDTH: 960
       ENCODING: "jpeg"
@@ -111,7 +112,7 @@ nodes:
     path: /usr/local/bin/dora-v4l2-capture
     env:
       CAPTURE_PATH: "$WRIST_LEFT_CAMERA"
-      CAPTURE_FPS: 60
+      CAPTURE_FPS: 30
       IMAGE_HEIGHT: 600
       IMAGE_WIDTH: 960
       ENCODING: "jpeg"

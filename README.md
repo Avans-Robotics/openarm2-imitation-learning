@@ -84,7 +84,11 @@ images), and asks for `yes` before starting. Then open the UI at
 
 What happens on the robot:
 
-1. **At start both arms power on** and move to the start pose (elbows ~90°).
+1. **At start both arms power on** and move to the start pose in ~6 s: out to
+   the side first, then elbows to ~90°, then in, so the forearms don't sweep
+   through a table in front (`docker/dora/overlay/openarm_pedestal_safe.yaml`).
+   Stop Arm / Quit takes the reverse path and ends hanging before the motors
+   are disabled.
 2. A follower ignores the KER until you **squeeze that KER gripper** almost
    closed. While squeezed it creeps (~0.25 rad/s) towards the KER pose; release
    to pause. Within 0.1 rad on all joints it follows the KER live.

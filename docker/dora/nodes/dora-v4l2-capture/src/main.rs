@@ -38,12 +38,16 @@ use v4l::video::capture::Parameters;
 use v4l::video::Capture;
 use v4l::{Device, FourCC};
 
+const STALL_TIMEOUT: Duration = Duration::from_secs(1);
+const GIVE_UP: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 struct Stats {
     frames: u64,
     flagged: u64,
     short: u64,
     dropped_seq: u64,
+    restarts: u64,
 }
 
 struct Latest {
@@ -75,51 +79,73 @@ fn yuyv_to_bgr(src: &[u8], dst: &mut [u8], w: usize) {
     });
 }
 
+/// One streaming session; returns on error, including a stall (no frame for
+/// STALL_TIMEOUT).
+fn stream_session(path: &str, w: usize, h: usize, fps: u32, shared: &Arc<(Mutex<Latest>, Condvar)>, stats: &Arc<Mutex<Stats>>) -> std::io::Result<()> {
+    let dev = Device::with_path(path)?;
+    let mut fmt = dev.format()?;
+    fmt.width = w as u32;
+    fmt.height = h as u32;
+    fmt.fourcc = FourCC::new(b"YUYV");
+    let fmt = dev.set_format(&fmt)?;
+    if fmt.width as usize != w || fmt.height as usize != h || fmt.fourcc != FourCC::new(b"YUYV") {
+        return Err(std::io::Error::other(format!(
+            "driver offers {}x{} {} instead of {w}x{h} YUYV", fmt.width, fmt.height, fmt.fourcc
+        )));
+    }
+    dev.set_params(&Parameters::with_fps(fps))?;
+    let expected = w * h * 2;
+    let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 4)?;
+    stream.set_timeout(STALL_TIMEOUT);
+    let mut last_seq: Option<u32> = None;
+    println!("[v4l2-capture] {path}: {w}x{h} YUYV @ {fps} fps");
+    loop {
+        let (buf, meta) = stream.next()?;
+        let bad_flag = meta.flags.contains(Flags::ERROR);
+        let short = (meta.bytesused as usize) < expected;
+        {
+            let mut s = stats.lock().unwrap();
+            s.frames += 1;
+            if let Some(prev) = last_seq {
+                s.dropped_seq += meta.sequence.wrapping_sub(prev).saturating_sub(1) as u64;
+            }
+            s.flagged += bad_flag as u64;
+            s.short += (short && !bad_flag) as u64;
+        }
+        last_seq = Some(meta.sequence);
+        if bad_flag || short {
+            continue; // never hand on a faulty frame
+        }
+        let (lock, cv) = &**shared;
+        let mut latest = lock.lock().unwrap();
+        latest.yuyv.clear();
+        latest.yuyv.extend_from_slice(&buf[..expected]);
+        latest.id += 1;
+        cv.notify_all();
+    }
+}
+
+/// Keep the camera streaming: a stalled or failed stream is closed and
+/// reopened (the Arducams have been seen to stop delivering frames without
+/// any kernel error). Gives up after GIVE_UP without a working stream.
 fn capture_loop(path: String, w: usize, h: usize, fps: u32, shared: Arc<(Mutex<Latest>, Condvar)>, stats: Arc<Mutex<Stats>>) {
-    let run = || -> std::io::Result<()> {
-        let dev = Device::with_path(&path)?;
-        let mut fmt = dev.format()?;
-        fmt.width = w as u32;
-        fmt.height = h as u32;
-        fmt.fourcc = FourCC::new(b"YUYV");
-        let fmt = dev.set_format(&fmt)?;
-        if fmt.width as usize != w || fmt.height as usize != h || fmt.fourcc != FourCC::new(b"YUYV") {
-            return Err(std::io::Error::other(format!(
-                "{path}: driver offers {}x{} {} instead of {w}x{h} YUYV", fmt.width, fmt.height, fmt.fourcc
-            )));
+    let mut failing_since: Option<Instant> = None;
+    loop {
+        let before = stats.lock().unwrap().frames;
+        let err = stream_session(&path, w, h, fps, &shared, &stats).unwrap_err();
+        let got_frames = stats.lock().unwrap().frames > before;
+        if got_frames {
+            failing_since = None;
         }
-        dev.set_params(&Parameters::with_fps(fps))?;
-        let expected = w * h * 2;
-        let mut stream = Stream::with_buffers(&dev, Type::VideoCapture, 4)?;
-        let mut last_seq: Option<u32> = None;
-        println!("[v4l2-capture] {path}: {w}x{h} YUYV @ {fps} fps");
-        loop {
-            let (buf, meta) = stream.next()?;
-            let bad_flag = meta.flags.contains(Flags::ERROR);
-            let short = (meta.bytesused as usize) < expected;
-            {
-                let mut s = stats.lock().unwrap();
-                s.frames += 1;
-                if let Some(prev) = last_seq {
-                    s.dropped_seq += meta.sequence.wrapping_sub(prev).saturating_sub(1) as u64;
-                }
-                s.flagged += bad_flag as u64;
-                s.short += (short && !bad_flag) as u64;
-            }
-            last_seq = Some(meta.sequence);
-            if bad_flag || short {
-                continue; // never hand on a faulty frame
-            }
-            let (lock, cv) = &*shared;
-            let mut latest = lock.lock().unwrap();
-            latest.yuyv.clear();
-            latest.yuyv.extend_from_slice(&buf[..expected]);
-            latest.id += 1;
-            cv.notify_all();
+        let since = *failing_since.get_or_insert_with(Instant::now);
+        if since.elapsed() > GIVE_UP {
+            eprintln!("[v4l2-capture] {path}: no working stream for {GIVE_UP:?} ({err}); giving up");
+            break;
         }
-    };
-    if let Err(e) = run() {
-        eprintln!("[v4l2-capture] {path}: {e}");
+        let what = if err.kind() == std::io::ErrorKind::TimedOut { "stalled (no frame)".to_string() } else { err.to_string() };
+        stats.lock().unwrap().restarts += 1;
+        eprintln!("[v4l2-capture] {path}: {what}; restarting stream");
+        thread::sleep(Duration::from_millis(200));
     }
     let (lock, cv) = &*shared;
     lock.lock().unwrap().alive = false;
@@ -155,13 +181,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut yuyv = Vec::new();
     let mut last_sent = 0u64;
     let mut sent = 0u64;
+    let mut skipped = 0u64;
     let mut last_stats = Instant::now();
 
     while let Some(event) = events.recv() {
         match event {
             Event::Input { id, .. } if id.as_str() == "tick" => {
                 // Wait briefly for a frame newer than the last one sent (keeps
-                // the output paced by the camera); fall back to the newest one.
+                // the output paced by the camera). Never resend an old frame:
+                // a stalled camera must show up as a lower rate, not as a
+                // frozen image in the UI and the recordings.
                 let (lock, cv) = &*shared;
                 let mut latest = lock.lock().unwrap();
                 if latest.id == last_sent && latest.alive {
@@ -170,14 +199,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if !latest.alive {
                     return Err(format!("camera {path} stopped").into());
                 }
-                if latest.id == 0 {
-                    continue; // no good frame yet
+                let fresh = latest.id != last_sent;
+                if fresh {
+                    last_sent = latest.id;
+                    std::mem::swap(&mut yuyv, &mut latest.yuyv);
+                } else {
+                    skipped += 1;
                 }
-                last_sent = latest.id;
-                std::mem::swap(&mut yuyv, &mut latest.yuyv);
-                latest.yuyv.clear();
-                latest.yuyv.extend_from_slice(&yuyv); // keep a copy for the next tick
                 drop(latest);
+                if stats_every > 0.0 && last_stats.elapsed().as_secs_f64() >= stats_every {
+                    let s = stats.lock().unwrap();
+                    let pct = |n: u64| 100.0 * n as f64 / s.frames.max(1) as f64;
+                    println!(
+                        "[v4l2-capture] {path}: {} frames, dropped faulty {} ({:.2}%: {} error-flag, {} short), \
+                         {} lost in transfer, {sent} sent, {skipped} ticks without a new frame, {} stream restarts",
+                        s.frames, s.flagged + s.short, pct(s.flagged + s.short), s.flagged, s.short, s.dropped_seq, s.restarts
+                    );
+                    last_stats = Instant::now();
+                }
+                if !fresh {
+                    continue;
+                }
 
                 let mut params = MetadataParameters::default();
                 params.insert("encoding".into(), Parameter::String(encoding.clone()));
@@ -195,17 +237,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     node.send_output_raw(output.clone(), params, w * h * 3, |out| yuyv_to_bgr(&yuyv, out, w))?;
                 }
                 sent += 1;
-
-                if stats_every > 0.0 && last_stats.elapsed().as_secs_f64() >= stats_every {
-                    let s = stats.lock().unwrap();
-                    let pct = |n: u64| 100.0 * n as f64 / s.frames.max(1) as f64;
-                    println!(
-                        "[v4l2-capture] {path}: {} frames, dropped faulty {} ({:.2}%: {} error-flag, {} short), \
-                         {} lost in transfer, {sent} sent",
-                        s.frames, s.flagged + s.short, pct(s.flagged + s.short), s.flagged, s.short, s.dropped_seq
-                    );
-                    last_stats = Instant::now();
-                }
             }
             Event::InputClosed { id } if id.as_str() == "tick" => break,
             Event::Stop(_) => break,
