@@ -1,0 +1,149 @@
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-12-04 15:24:26.103405266 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-12-04 15:27:21.204068951 +0100
+@@ -66,6 +66,8 @@
+     task_title: str = ""
+     arm_status_right: str = "stopped"
+     arm_status_left: str = "stopped"
++    # Shown as a red banner, e.g. when a saved episode turned out incomplete.
++    warning: str = ""
+ 
+ 
+ state = State()
+@@ -357,6 +359,70 @@
+     state.task_title = tasks[state.task_index]["prompt"]
+ 
+ 
++METADATA_PATH = pathlib.Path("metadata.yaml")  # set in main()
++
++
++# The recorder's dataset (data/<leader>-<robot>/dataset, as in dataflow.yaml).
++def _dataset_dir() -> pathlib.Path:
++    return pathlib.Path(os.getenv("DATASET_DIR") or
++                        f"data/{os.getenv('LEADER', 'dummy')}-{os.getenv('ROBOT', 'dummy')}/dataset")
++
++
++def _next_free_episode_number() -> int:
++    """Continue after the episodes already in the dataset.
++
++    The recorder refuses (and crashes on) an episode number that already
++    exists, and this UI used to count from 0 in every session, so the first
++    episode of a second session into the same dataset was lost.
++    """
++    try:
++        meta = yaml.safe_load((_dataset_dir() / "metadata.yaml").read_text()) or {}
++        ids = [int(e["id"]) for e in meta.get("episodes", [])]
++    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
++        ids = []
++    try:
++        ids += [int(d.name) for d in (_dataset_dir() / "episodes").iterdir() if d.name.isdigit()]
++    except OSError:
++        pass
++    return max(ids) + 1 if ids else 0
++
++
++async def _check_episode(number: int) -> None:
++    """Check a finished episode on disk; warn in the UI if data is missing.
++
++    In a live session the recorder once stopped receiving camera images and
++    arm states (KER actions kept coming) without any visible sign.
++    """
++    ep = _dataset_dir() / "episodes" / str(number)
++    try:
++        cams = list((yaml.safe_load(METADATA_PATH.read_text()) or {})
++                    ["equipment"]["perceptions"]["cameras"])
++    except (OSError, KeyError, TypeError, yaml.YAMLError):
++        cams = []
++    problems = []
++    for _ in range(15):  # arm states are written when the episode is finished
++        await asyncio.sleep(1)
++        problems = [f"no images from {c}" for c in cams
++                    if not (ep / "cameras" / c).is_dir() or not any((ep / "cameras" / c).iterdir())]
++        problems += [f"no {s} arm states" for s in ("right", "left")
++                     if not (ep / "obs" / "arms" / s / "state.parquet").exists()]
++        if not problems:
++            return
++    state.warning = (f"Episode {number} was saved INCOMPLETE ({'; '.join(problems)}). "
++                     "Quit (hold pedal 2) and restart before recording more.")
++    print("WARNING: " + state.warning, flush=True)
++    await _notify_state_changed()
++
++
++# The UI's event loop; the button/pedal routes run in a worker thread.
++MAIN_LOOP = None
++
++
++def _schedule_episode_check(number: int) -> None:
++    if MAIN_LOOP is not None:
++        asyncio.run_coroutine_threadsafe(_check_episode(number), MAIN_LOOP)
++
++
+ def _command_start():
+     """Start a new episode."""
+     node.send_output(
+@@ -376,6 +442,7 @@
+     """Finish the current episode successfully."""
+     node.send_output("command", pa.array(["success"]))
+     state.collecting = False
++    _schedule_episode_check(state.episode_number)
+     state.episode_number += 1
+     next_task()
+ 
+@@ -384,6 +451,7 @@
+     """Finish the current episode unsuccessfully."""
+     node.send_output("command", pa.array(["fail"]))
+     state.collecting = False
++    _schedule_episode_check(state.episode_number)
+     state.episode_number += 1
+     next_task()
+ 
+@@ -664,6 +732,8 @@
+ 
+ async def _main_dora(server):
+     """Quit the Web application when this dataflow is stopped."""
++    global MAIN_LOOP
++    MAIN_LOOP = asyncio.get_running_loop()
+     # Bring the arm(s) up on boot. dora-openarm no longer auto-starts
+     _command_arm_start()
+     retry_task = asyncio.create_task(_retry_boot_arm_start())  # noqa: F841
+@@ -785,6 +855,10 @@
+     metadata = load_yaml(args.metadata_file)
+     tasks = metadata["tasks"]
+     state.task_title = tasks[state.task_index]["prompt"]
++    global METADATA_PATH
++    METADATA_PATH = pathlib.Path(args.metadata_file)
++    state.episode_number = _next_free_episode_number()
++    print(f"Dataset {_dataset_dir()}: next episode {state.episode_number}", flush=True)
+ 
+     node = dora.Node()
+     asyncio.run(_main_async())
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html	2026-12-04 15:24:26.104256406 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html	2026-12-04 15:24:42.611013671 +0100
+@@ -277,6 +277,16 @@
+       .bus-badge.warn { background: #33290a; color: #ffcc00; }
+       .bus-badge.error { background: #3a0d16; color: #ff3355; }
+ 
++      .episode-warning {
++        background: #b00020;
++        color: #fff;
++        font-weight: bold;
++        padding: 0.8rem 1rem;
++        margin: 0.5rem auto;
++        max-width: 960px;
++        border-radius: 6px;
++        text-align: center;
++      }
+       .cooldown-toast {
+         position: fixed;
+         bottom: 32px;
+@@ -303,6 +313,9 @@
+   </head>
+   <body>
+     <div id="cooldown-toast" class="cooldown-toast">Recording too short — hold on a sec</div>
++    {% if state.warning -%}
++    <div class="episode-warning">{{ state.warning }}</div>
++    {% endif -%}
+ 
+     <div class="top-row">
+       <div class="episode">

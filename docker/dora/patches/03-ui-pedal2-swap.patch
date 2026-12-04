@@ -1,0 +1,44 @@
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html	2026-12-04 14:08:14.000000000 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/templates/root.html	2026-12-04 15:09:57.855793647 +0100
+@@ -504,15 +504,14 @@
+         }
+ 
+         if (event.key.toLowerCase() === "b") {
+-          // `b` is quit (short press) / arm start-pause toggle (long press).
+-          // The toggle works on both the start and collecting panels.
++          // `b` (pedal 2): arm start/stop toggle (short press) / quit (long
++          // press). Swapped from upstream so that the frequent action is the
++          // easy one and quitting needs a deliberate hold.
+           if (!armTimer) {
+             armTimer = setTimeout(() => {
+               armTimer = null;
+-              const armForm =
+-                document.getElementById("arm-start-form") ||
+-                document.getElementById("arm-stop-form");
+-              if (armForm) armForm.submit();
++              const quitForm = document.getElementById("quit-form");
++              if (quitForm) quitForm.submit();
+             }, LONG_PRESS_MS);
+           }
+         }
+@@ -571,13 +570,15 @@
+         }
+ 
+         if (event.key.toLowerCase() === "b") {
+-          // Short press (timer still pending): quit. A long press already
+-          // fired the arm toggle from the timer, so do nothing here.
++          // Short press (timer still pending): arm start/stop toggle. A long
++          // press already fired quit from the timer, so do nothing here.
+           if (armTimer) {
+             clearTimeout(armTimer);
+             armTimer = null;
+-            const quitForm = document.getElementById("quit-form");
+-            if (quitForm) quitForm.submit();
++            const armForm =
++              document.getElementById("arm-start-form") ||
++              document.getElementById("arm-stop-form");
++            if (armForm) armForm.submit();
+           }
+         }
+ 

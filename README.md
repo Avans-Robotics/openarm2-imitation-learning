@@ -96,6 +96,20 @@ What happens on the robot:
    it. **Stop Arm** returns to the stop pose and disables the motors (the
    forearms drop, support them). **Quit** ends the whole dataflow.
 
+Foot pedal (3-pedal HID, types `a`/`b`/`c`; click the UI page once so it has
+keyboard focus):
+
+| Pedal | Press | Hold ≥ 1 s |
+|---|---|---|
+| 1 (`a`) | while recording: Fail | while recording: Cancel |
+| 2 (`b`) | Arm stop/start (UI keeps running) | Quit |
+| 3 (`c`) | Start! / Success | Skip task |
+
+Pedal 2 is swapped from upstream (UI patch 03). About 5 s after Success/Fail
+the UI checks the saved episode (images from every camera, arm states); if
+anything is missing a red banner says so: quit and restart before recording
+more. A new session continues the episode numbering of an existing dataset.
+
 Tasks (the prompts saved with each episode) are the `tasks:` list in
 [`docker/dora/overlay/metadata_pedestal-zed.yaml`](docker/dora/overlay/metadata_pedestal-zed.yaml).
 The UI steps through them in order; **Skip task** moves on. Changing that list
@@ -135,7 +149,10 @@ train-act ker-pedestal-zed --steps=2000   # ACT on the laptop GPU -> workspace/o
 then scales the camera videos to 640 px wide (`--image-width W`, `0` keeps the
 full size). Full-size images don't fit in GPU memory: five 960×600 cameras
 already exceed 23 GB with ACT at batch size 4, while 640 px needs ~9 GB at
-batch size 8. `train-act` passes extra options to `lerobot-train`.
+batch size 8. Episodes shorter than
+3 s (`--min-duration`) or without arm states / camera images are left out
+(listed as SKIP; the recording itself is untouched; `--keep-all` disables).
+`train-act` passes extra options to `lerobot-train`.
 
 ### 4. Run a trained policy on the arms (inference)
 
@@ -195,6 +212,11 @@ Cancel** stops the policy and the arms hold. Stop Arm / Quit work as always.
   while the followers' inputs are flooded at start-up (both arms stay
   STOPPED). The UI patch resends it once 15 s after boot if both arms are
   still stopped and nobody pressed Start/Stop Arm; or press Start Arm.
+- **Recorder lost cameras/arm states (unsolved).** In one live session the
+  recorder stopped receiving camera images and arm states after 4 episodes
+  while KER actions kept being recorded. Not reproduced with the dummy robot
+  or a synthetic load test (`docker/dora/test/recorder-load.yaml`); the UI
+  now flags such episodes right away and `convert-dataset` skips them.
 - **Arducam hang.** An Arducam B0495 can hang in its 960x600 mode (no frames,
   no kernel error). `dora-v4l2-capture` detects the stall after 1 s, briefly
   streams another mode and reopens the configured one, which fixes it.
