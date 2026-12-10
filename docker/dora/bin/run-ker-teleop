@@ -133,6 +133,13 @@ if [[ "$ROBOT" != dummy && "$ROBOT" != mujoco ]]; then
       ip link set "$i" type can bitrate 1000000 dbitrate 5000000 fd on restart-ms 100
       ip link set "$i" up
     fi
+    # Both arms share one PCAN adapter and send ~2000 frames/s each; the
+    # default send queue (10 frames) overflowed ~1% of the arm commands
+    # (follower log: "write_no_buffer"). Re-created interfaces get 10 again.
+    if (( $(cat /sys/class/net/$i/tx_queue_len) < 100 )); then
+      ip link set "$i" txqueuelen 100
+      echo ">>> $i send queue set to 100 frames"
+    fi
   done
   if [[ "$LEADER" == policy ]]; then
     cat <<'EOF'

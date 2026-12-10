@@ -200,6 +200,10 @@ Cancel** stops the policy and the arms hold. Stop Arm / Quit work as always.
   reset the hub: `can0`/`can1` come back DOWN and a running dataflow loses the
   arms. Plug new devices into the laptop directly. `run-ker-teleop` re-configures
   CAN when it is down.
+- **CAN send queue.** Both arms share one PCAN adapter (~2000 frames/s per
+  arm). With the default send queue of 10 frames about 1% of the arm commands
+  were dropped (`write_no_buffer` in the follower log); `run-ker-teleop` sets
+  it to 100 frames on every start.
 - **ZED Mini** must be on a laptop USB 3 port, not a hub: on USB 2 only its IMU
   appears, on the shared hub frames tear. Each UVC mode is only clean at its
   maximum frame rate, so 3840×1080 @ 30 fps (1920×1080 per eye) is used.
