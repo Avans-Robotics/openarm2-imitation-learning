@@ -1,0 +1,65 @@
+diff -ruN a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py
+--- a/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-12-04 16:24:34.000000000 +0100
++++ b/nodes/dora-openarm-data-collection-ui/src/dora_openarm_data_collection_ui/main.py	2026-12-10 11:54:27.630881364 +0100
+@@ -410,8 +410,14 @@
+                      if not (ep / "obs" / "arms" / s / "state.parquet").exists()]
+         if not problems:
+             return
+-    state.warning = (f"Episode {number} was saved INCOMPLETE ({'; '.join(problems)}). "
+-                     "Quit (hold pedal 2) and restart before recording more.")
++    stopped = episodes_with_stopped_arms.get(number)
++    if stopped and all("arm states" in p for p in problems):
++        # Not the recorder fault: a stopped arm publishes no state.
++        state.warning = (f"Episode {number} has no arm states for the time the {stopped} "
++                         "stopped. Remove it from the dataset; no restart needed.")
++    else:
++        state.warning = (f"Episode {number} was saved INCOMPLETE ({'; '.join(problems)}). "
++                         "Quit (hold pedal 2) and restart before recording more.")
+     print("WARNING: " + state.warning, flush=True)
+     await _notify_state_changed()
+ 
+@@ -476,8 +482,32 @@
+         asyncio.run_coroutine_threadsafe(_check_episode(number), MAIN_LOOP)
+ 
+ 
++# A stopped arm publishes no state, so an episode recorded while an arm is
++# stopped has no arm observations (happened with pedal 2 pressed before
++# pedal 1). Episode number -> "left arm was" / "arms were", for the check.
++episodes_with_stopped_arms: dict[int, str] = {}
++
++
++def _stopped_arms() -> list[str]:
++    return [side for side in ("left", "right")
++            if getattr(state, f"arm_status_{side}") == "stopped"]
++
++
++def _describe_stopped(sides: list[str]) -> str:
++    return "arms were" if len(sides) > 1 else f"{sides[0]} arm was"
++
++
+ def _command_start():
+-    """Start a new episode."""
++    """Start a new episode (refused while an arm is stopped)."""
++    stopped = _stopped_arms()
++    if stopped:
++        which = "both arms are" if len(stopped) > 1 else f"the {stopped[0]} arm is"
++        state.warning = (f"NOT RECORDING: {which} stopped. Press pedal 2 (or Start Arm), "
++                         "wait until the arms are in the start pose, then start the episode.")
++        print("Start refused: " + state.warning, flush=True)
++        return
++    if state.warning.startswith("NOT RECORDING"):
++        state.warning = ""
+     node.send_output(
+         "command",
+         pa.array(["start"]),
+@@ -822,6 +852,10 @@
+                 # Only notify on an actual change. The follower may publish repeated (heartbeat) status values;
+                 if getattr(state, event_id) != value:
+                     setattr(state, event_id, value)
++                    if state.collecting and value == "stopped":
++                        sides = [s for s in ("left", "right")
++                                 if getattr(state, f"arm_status_{s}") == "stopped"]
++                        episodes_with_stopped_arms[state.episode_number] = _describe_stopped(sides)
+                     await _notify_state_changed()
+                 continue
+             if event_id in ARM_STATE_INPUTS:

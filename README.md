@@ -112,6 +112,10 @@ an episode (UI patch 05). About 5 s after Success/Fail
 the UI checks the saved episode (images from every camera, arm states); if
 anything is missing a red banner says so: quit and restart before recording
 more. A new session continues the episode numbering of an existing dataset.
+Start! is refused while an arm is stopped (a stopped arm publishes no state,
+so the episode would have no arm data): a red "NOT RECORDING" banner says to
+start the arms first (UI patch 07). If an arm is stopped during an episode,
+the check says so and that episode should be removed (no restart needed).
 
 Tasks (the prompts saved with each episode) are the `tasks:` list in
 [`docker/dora/overlay/metadata_pedestal-zed.yaml`](docker/dora/overlay/metadata_pedestal-zed.yaml).
