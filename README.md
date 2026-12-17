@@ -198,6 +198,23 @@ Cancel** stops the policy and the arms hold. Stop Arm / Quit work as always.
   followers align without the KER's gripper trigger and publish their state on
   the 250 Hz tick.
 
+### Training on the Avans AI Lab
+
+The AI Lab (`ssh simon@ailab.avans.nl`, 4x RTX PRO 6000 shared) has a Slurm
+queue, but its node has been drained since 2026-12-11, so jobs never start.
+[`docker/lerobot/ailab/queue-act`](docker/lerobot/ailab/queue-act) is a small
+queue instead: it waits until a GPU has 16 GB free and trains there (ACT uses
+~8 GB at batch 8, ~8 steps/s). Setup on the server: `~/openarm/env`
+(miniforge env, `lerobot[training]==0.7.0`), datasets in `~/openarm/datasets`.
+
+```bash
+rsync -a docker/lerobot/workspace/datasets/ker-pedestal-zed/ simon@ailab.avans.nl:openarm/datasets/ker-pedestal-zed/
+rsync -a docker/lerobot/ailab/queue-act simon@ailab.avans.nl:openarm/
+ssh simon@ailab.avans.nl 'tmux new -d -s openarm-act "~/openarm/queue-act ker-pedestal-zed --steps=100000 --save_freq=10000 --num_workers=8"'
+ssh simon@ailab.avans.nl 'tail -c 300 ~/openarm/outputs/act-*.log'      # progress
+rsync -a simon@ailab.avans.nl:openarm/outputs/<run>/ docker/lerobot/workspace/outputs/<run>/   # then policy-server
+```
+
 ## Known quirks
 
 - **USB hub resets.** Plugging a device into the hub the PCAN adapter is on can
@@ -244,7 +261,7 @@ Cancel** stops the policy and the arms hold. Stop Arm / Quit work as always.
 - [x] KER teleop and recording with the dora UI, ZED head camera, camera preview
 - [ ] Wrist cameras (cables on order)
 - [x] LeRobot GPU container: convert recordings to LeRobot v3.0, train ACT on the laptop
-- [ ] Training on the Avans AI Lab
+- [x] Training on the Avans AI Lab (`queue-act`, Slurm node drained)
 - [x] Inference from dora: a `policy` leader that gets actions from a policy
       server on the laptop GPU (tested end to end with the dummy robot)
 - [ ] First policy trained on real KER episodes, tested on the arms

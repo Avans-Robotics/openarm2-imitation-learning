@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Queue an ACT training on the Avans AI Lab (ailab.avans.nl) without Slurm.
+#
+# The Slurm node has been drained since 2026-12-11 ("gres/gpu count reported
+# lower than configured"), so sbatch jobs never start. This script is a
+# small queue instead: it waits until one of the shared GPUs has NEED_GB
+# free memory, then trains on that GPU. Run it in tmux so it survives logout:
+#
+#   tmux new -d -s act '~/openarm/queue-act ker-pedestal-zed'
+#   tmux attach -t act                    # watch (Ctrl-b d to detach)
+#   tail -f ~/openarm/outputs/act-*/train.log
+#
+# Setup (once): ~/openarm/env = python3.12 venv with lerobot[training]==0.7.0
+# (same version as the laptop's openarm-lerobot image); datasets are rsynced
+# to ~/openarm/datasets/<name> from the laptop's converted LeRobot datasets.
+# Extra arguments go to lerobot-train.
+set -euo pipefail
+name=${1:?Usage: queue-act <dataset> [lerobot-train options]}; shift
+NEED_GB=${NEED_GB:-16}
+POLL_S=${POLL_S:-60}
+base=~/openarm
+root="$base/datasets/$name"
+[[ -f "$root/meta/info.json" ]] || { echo "no LeRobot dataset at $root"; exit 1; }
+run="act-$name-$(date +%Y%m%d-%H%M%S)"
+out="$base/outputs/$run"
+
+echo "[$(date +%T)] $run: waiting for a GPU with >= ${NEED_GB} GB free"
+while true; do
+  # index, free MiB -> the GPU with the most free memory
+  read -r gpu free < <(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits |
+                       tr -d ' ' | tr ',' ' ' | sort -k2 -n -r | head -1)
+  (( free >= NEED_GB * 1024 )) && break
+  sleep "$POLL_S"
+done
+echo "[$(date +%T)] starting on GPU $gpu ($((free / 1024)) GB free) -> $out"
+
+export CUDA_VISIBLE_DEVICES=$gpu HF_HUB_OFFLINE=1
+mkdir -p "$base/outputs"
+# lerobot-train refuses an existing output_dir, so log next to it.
+"$base/env/bin/lerobot-train" \
+  --dataset.repo_id="local/$name" \
+  --dataset.root="$root" \
+  --policy.type=act \
+  --policy.device=cuda \
+  --policy.push_to_hub=false \
+  --output_dir="$out" \
+  --job_name="$run" \
+  "$@" 2>&1 | tee "$base/outputs/$run.log"
